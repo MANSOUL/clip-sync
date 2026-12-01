@@ -96,6 +96,29 @@ class TestClipSync(unittest.TestCase):
         self.assertEqual(c1["id"], c2["id"])
         self.assertFalse(c2["changed"])
 
+    def test_repush_old_text_moves_to_front_without_duplicate(self):
+        # 复现：点历史里的一条旧记录复制，客户端会把它重新推上来。
+        self.req("POST", "/clip", {"text": "旧记录", "device": "a"})
+        self.req("POST", "/clip", {"text": "新记录", "device": "b"})
+        _, c = self.req("POST", "/clip", {"text": "旧记录", "device": "a"})
+        self.assertTrue(c["changed"])
+        _, body = self.req("GET", "/history?limit=100")
+        texts = [x["text"] for x in body["clips"]]
+        self.assertEqual(texts.count("旧记录"), 1)
+        self.assertEqual(texts[0], "旧记录")
+        self.assertIn("新记录", texts)
+
+    def test_load_dedupes_history(self):
+        tmp = tempfile.mkdtemp(prefix="clip-sync-test-load-")
+        d = Path(tmp)
+        row = {"id": "a1", "hash": "h1", "text": "重复",
+               "device": "a", "ts": "2026-12-01T00:00:00+00:00"}
+        (d / "history.jsonl").write_text(
+            json.dumps(row, ensure_ascii=False) + "\n" +
+            json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        store = srv.Store(d)
+        self.assertEqual([c["text"] for c in store.history], ["重复"])
+
     def test_since_returns_unchanged(self):
         _, clip = self.req("POST", "/clip",
                            {"text": "轮询", "device": "ios"})

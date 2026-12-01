@@ -73,7 +73,16 @@ class Store:
                 rows = [json.loads(line) for line in
                         hist.read_text(encoding="utf-8").splitlines()
                         if line.strip()]
-                self.history = rows[:MAX_HISTORY]
+                seen = set()
+                deduped = []
+                for r in rows:
+                    h = r.get("hash")
+                    if h is not None and h in seen:
+                        continue
+                    if h is not None:
+                        seen.add(h)
+                    deduped.append(r)
+                self.history = deduped[:MAX_HISTORY]
             except (OSError, ValueError):
                 self.history = []
 
@@ -89,7 +98,11 @@ class Store:
                                 for r in self.history), encoding="utf-8")
 
     def push(self, text: str, device: str) -> dict:
-        """存一条；与当前相同 hash 时返回当前那条，不重复记。"""
+        """存一条；与当前相同 hash 时返回当前那条，不重复记。
+
+        同一文本在历史里只留一条：重新推上来（比如点了历史里的旧
+        记录复制）就挪到最前面，不再留一份旧的。
+        """
         h = _hash(text)
         with self.lock:
             if self.current and self.current["hash"] == h:
@@ -97,7 +110,8 @@ class Store:
             clip = {"id": uuid.uuid4().hex[:12], "hash": h, "text": text,
                     "device": device, "ts": _now(), "changed": True}
             self.current = clip
-            self.history = [clip] + self.history[:MAX_HISTORY - 1]
+            self.history = [clip] + [c for c in self.history
+                                     if c["hash"] != h][:MAX_HISTORY - 1]
             self._save()
             return dict(clip)
 
