@@ -25,11 +25,11 @@ jobs:
       - working-directory: app
         run: flutter test
       - working-directory: app
-        run: flutter build apk --release
+        run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
         with:
           name: clip-sync-android-apk
-          path: app/build/app/outputs/flutter-apk/app-release.apk
+          path: app/build/app/outputs/flutter-apk/app-*-release.apk
 
   macos:
     name: macOS app
