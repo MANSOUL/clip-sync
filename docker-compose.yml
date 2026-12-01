@@ -1,0 +1,15 @@
+services:
+  clip-sync:
+    build: .
+    image: clip-sync:latest
+    container_name: clip-sync
+    restart: unless-stopped
+    ports:
+      - "8899:8899"
+    environment:
+      CLIP_TOKEN: ${CLIP_TOKEN:?CLIP_TOKEN 未设置}
+    volumes:
+      - clip-sync-data:/data
+
+volumes:
+  clip-sync-data:

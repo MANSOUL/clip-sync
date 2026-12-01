@@ -1,0 +1,34 @@
+# Secrets — never commit the token or any local config holding it.
+.token
+dist/
+*.env
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/build/
+app/.idea/
+*.iml
+
+# Android
+app/android/.gradle/
+app/android/app/build/
+app/android/local.properties
+
+# macOS / iOS / Windows build outputs
+app/macos/Flutter/GeneratedPluginRegistrant.swift
+app/ios/Flutter/GeneratedPluginRegistrant.h
+app/ios/Flutter/GeneratedPluginRegistrant.m
+app/windows/flutter/generated_plugin_registrant.cc
+app/windows/flutter/generated_plugin_registrant.h
+
+# OS
+.DS_Store
+Thumbs.db

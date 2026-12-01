@@ -1,0 +1,29 @@
+name: clip_sync
+description: "clip-sync: clipboard sync across Mac, Windows, Android and iPhone."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.35.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  crypto: ^3.0.6
+  flutter_secure_storage: ^9.2.4
+  http: ^1.4.0
+  material_ui: ^1.12.0
+  shared_preferences: ^2.5.3
+  tray_manager: ^0.5.0
+  window_manager: ^0.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/tray_icon.png
