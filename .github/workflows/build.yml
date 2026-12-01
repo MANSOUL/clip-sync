@@ -1,0 +1,106 @@
+name: Build clip-sync app
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - working-directory: app
+        run: flutter analyze
+      - working-directory: app
+        run: flutter test
+      - working-directory: app
+        run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-sync-android-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+
+  macos:
+    name: macOS app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - working-directory: app
+        run: flutter build macos --release
+      - run: ditto -c -k --keepParent app/build/macos/Build/Products/Release/clip_sync.app clip-sync-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-sync-macos-app
+          path: clip-sync-macos.zip
+
+  windows:
+    name: Windows exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - working-directory: app
+        run: flutter build windows --release
+      - run: Compress-Archive -Path app\build\windows\x64\runner\Release\* -DestinationPath clip-sync-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-sync-windows
+          path: clip-sync-windows.zip
+
+  ios-unsigned:
+    name: iOS app (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - working-directory: app
+        run: flutter build ios --release --no-codesign
+      - run: ditto -c -k --keepParent app/build/ios/iphoneos/Runner.app clip-sync-ios-unsigned.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-sync-ios-unsigned
+          path: clip-sync-ios-unsigned.zip
+
+  release:
+    name: GitHub Release
+    needs: [android, macos, windows, ios-unsigned]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - run: |
+          ls -R artifacts
+          gh release create "${{ github.ref_name }}" \
+            artifacts/clip-sync-android-apk/app-release.apk \
+            artifacts/clip-sync-macos-app/clip-sync-macos.zip \
+            artifacts/clip-sync-windows/clip-sync-windows.zip \
+            artifacts/clip-sync-ios-unsigned/clip-sync-ios-unsigned.zip \
+            --title "clip-sync ${{ github.ref_name }}" \
+            --notes "Android APK / macOS app / Windows exe / 未签名的 iOS 包（需自行签名，见 app/README.md）。"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
