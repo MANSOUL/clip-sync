@@ -37,9 +37,11 @@ Future<void> main() async {
     await _initTray(sync);
     sync.startAutoSync();
   } else {
-    // Mobile: sync once when the app opens. No background clipboard
+    // Mobile: sync once when the app opens, then keep polling the server
+    // while the app is in the foreground. No background clipboard
     // reading — both Android and iOS forbid it.
     await sync.syncNow();
+    sync.startServerPoll();
   }
 
   runApp(ClipSyncApp(settings: settings, sync: sync));
@@ -120,9 +122,17 @@ class _ClipSyncAppState extends State<ClipSyncApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Mobile: sync once each time the app comes to the foreground.
+    // Mobile: sync once each time the app comes to the foreground, and
+    // keep polling the server while it stays there; stop when it goes
+    // to the background.
     if (!isDesktop && state == AppLifecycleState.resumed) {
       widget.sync.syncNow();
+      widget.sync.startServerPoll();
+    } else if (!isDesktop &&
+        (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.inactive ||
+            state == AppLifecycleState.detached)) {
+      widget.sync.stopServerPoll();
     }
   }
 

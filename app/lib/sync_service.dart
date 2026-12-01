@@ -161,6 +161,38 @@ class SyncService extends ChangeNotifier {
     _localTimer = null;
   }
 
+  Timer? _serverTimer;
+
+  /// Mobile foreground polling: ask the server for newer clips every 2s.
+  /// Pull-only — it never reads the local clipboard, so Android 12+ does
+  /// not show a clipboard-access toast for it.
+  void startServerPoll() {
+    if (_serverTimer != null) return;
+    _serverTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (!settings.isConfigured || _busy) return;
+      _busy = true;
+      try {
+        final before = currentClip?.hash;
+        await _poll();
+        if (currentClip?.hash != before) {
+          lastSyncAt = DateTime.now();
+          notifyListeners();
+        }
+      } catch (e) {
+        status = SyncStatus.error;
+        statusMessage = '同步失败：$e';
+        notifyListeners();
+      } finally {
+        _busy = false;
+      }
+    });
+  }
+
+  void stopServerPoll() {
+    _serverTimer?.cancel();
+    _serverTimer = null;
+  }
+
   Future<void> refreshHistory() async {
     if (!settings.isConfigured) return;
     try {
@@ -186,6 +218,7 @@ class SyncService extends ChangeNotifier {
   @override
   void dispose() {
     stopAutoSync();
+    stopServerPoll();
     super.dispose();
   }
 }
