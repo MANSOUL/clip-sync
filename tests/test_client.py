@@ -50,7 +50,8 @@ class TestClientLoop(unittest.TestCase):
         (bindir / "pbpaste").chmod(0o755)
         (bindir / "pbcopy").chmod(0o755)
         cls.bindir = bindir
-        srv.STORE = srv.Store(Path(tmp) / "data")
+        srv.MANAGER = srv.StoreManager(Path(tmp) / "data",
+                                       owner_token="test-token")
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever,

@@ -133,6 +133,26 @@ class _HomeScreenState extends State<HomeScreen> {
                         label: const Text('立即同步'),
                       ),
                     ),
+                    if (sync.status == SyncStatus.unconfigured) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton(
+                          onPressed: () async {
+                            await Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => SettingsScreen(
+                                  settings: widget.settings,
+                                  sync: sync,
+                                ),
+                              ),
+                            );
+                            setState(() {});
+                          },
+                          child: const Text('没有 token？申请一个'),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

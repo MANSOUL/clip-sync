@@ -17,8 +17,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _serverCtrl;
   late final TextEditingController _tokenCtrl;
   late final TextEditingController _deviceCtrl;
+  late final TextEditingController _nameCtrl;
   bool _testing = false;
   String? _testResult;
+  bool _applying = false;
+  String? _applyResult;
 
   @override
   void initState() {
@@ -26,6 +29,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _serverCtrl = TextEditingController(text: widget.settings.serverUrl);
     _tokenCtrl = TextEditingController(text: widget.settings.token);
     _deviceCtrl = TextEditingController(text: widget.settings.deviceName);
+    _nameCtrl = TextEditingController(text: widget.settings.userName);
   }
 
   @override
@@ -33,6 +37,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _serverCtrl.dispose();
     _tokenCtrl.dispose();
     _deviceCtrl.dispose();
+    _nameCtrl.dispose();
     super.dispose();
   }
 
@@ -61,6 +66,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
+  Future<void> _apply() async {
+    setState(() {
+      _applying = true;
+      _applyResult = null;
+    });
+    // 先把服务器地址存下来，申请要发到这个地址。
+    widget.settings.serverUrl = _serverCtrl.text.trim();
+    widget.settings.deviceName = _deviceCtrl.text.trim();
+    await widget.settings.save();
+    final err = await widget.sync.requestToken(_nameCtrl.text.trim());
+    if (!mounted) return;
+    setState(() {
+      _applying = false;
+      if (err == null) {
+        _applyResult = '申请成功，token 已自动填好，开始同步吧';
+        _tokenCtrl.text = widget.settings.token;
+        _nameCtrl.text = widget.settings.userName;
+      } else {
+        _applyResult = err;
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -82,11 +110,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             controller: _tokenCtrl,
             decoration: const InputDecoration(
               labelText: 'Token',
-              hintText: '与服务器 CLIP_TOKEN 相同',
+              hintText: '已有 token 可直接填写，没有就点下面申请',
               border: OutlineInputBorder(),
             ),
             obscureText: true,
           ),
+          if (widget.settings.userName.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text('当前用户：${widget.settings.userName}'),
+          ],
           const SizedBox(height: 16),
           TextField(
             controller: _deviceCtrl,
@@ -96,6 +128,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
               border: OutlineInputBorder(),
             ),
           ),
+          const SizedBox(height: 24),
+          Text('还没有 token？', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameCtrl,
+            decoration: const InputDecoration(
+              labelText: '昵称（可选）',
+              hintText: '比如：小明',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton(
+              onPressed: _applying ? null : _apply,
+              child: Text(_applying ? '申请中…' : '申请 token'),
+            ),
+          ),
+          if (_applyResult != null) ...[
+            const SizedBox(height: 8),
+            Text(_applyResult!),
+          ],
           const SizedBox(height: 16),
           Row(
             children: [

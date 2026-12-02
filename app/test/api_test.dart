@@ -23,6 +23,24 @@ void main() {
     expect(clip.changed, isTrue);
   });
 
+  test('TokenGrant.fromJson parses an issued token', () {
+    final grant = TokenGrant.fromJson({
+      'user_id': 'u_abc12345',
+      'token': 'tok-xyz',
+      'name': '小明',
+    });
+    expect(grant.userId, 'u_abc12345');
+    expect(grant.token, 'tok-xyz');
+    expect(grant.name, '小明');
+  });
+
+  test('TokenGrant.fromJson tolerates missing fields', () {
+    final grant = TokenGrant.fromJson({});
+    expect(grant.userId, isEmpty);
+    expect(grant.token, isEmpty);
+    expect(grant.name, isEmpty);
+  });
+
   test('hashOf matches sha256 of the utf8 bytes', () {
     // echo -n "hello" | sha256sum
     expect(

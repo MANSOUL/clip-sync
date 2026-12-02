@@ -203,6 +203,34 @@ class SyncService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ask the server for a fresh token and adopt it.
+  /// Returns null on success, or a plain-language error message.
+  Future<String?> requestToken(String name) async {
+    try {
+      final grant = await _api.requestToken(
+        name: name,
+        device: settings.deviceName,
+      );
+      if (grant.token.isEmpty) return '申请失败：服务器没有返回 token';
+      settings.token = grant.token;
+      settings.userId = grant.userId;
+      settings.userName = grant.name;
+      await settings.save();
+      await adoptServerState();
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 429) {
+        if (e.message.contains('server full')) {
+          return '服务器名额已满，请联系管理员';
+        }
+        return '申请太频繁，稍后再试';
+      }
+      return '申请失败：服务器返回了 ${e.statusCode}';
+    } catch (_) {
+      return '网络不通，请检查网络或服务器地址';
+    }
+  }
+
   Future<bool> testConnection() async {
     if (!settings.isConfigured) return false;
     try {
