@@ -53,7 +53,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final sync = widget.sync;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Clip Sync'),
+        title: const Text('ClipPup 剪贴汪'),
         actions: [
           IconButton(
             icon: const Icon(Icons.settings),

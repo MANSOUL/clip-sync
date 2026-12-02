@@ -2,7 +2,7 @@
     <!-- Required: the app talks to the clip-sync server over HTTP. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="clip_sync"
+        android:label="ClipPup"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="true">

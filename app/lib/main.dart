@@ -25,7 +25,7 @@ Future<void> main() async {
         size: Size(420, 680),
         minimumSize: Size(360, 540),
         center: true,
-        title: 'Clip Sync',
+        title: 'ClipPup',
       ),
       () async {
         await windowManager.show();
@@ -139,7 +139,7 @@ class _ClipSyncAppState extends State<ClipSyncApp>
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Clip Sync',
+      title: 'ClipPup',
       theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
       home: HomeScreen(settings: widget.settings, sync: widget.sync),
     );
