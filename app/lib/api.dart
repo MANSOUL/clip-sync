@@ -52,6 +52,20 @@ class TokenGrant {
   final String name;
 }
 
+class MeInfo {
+  const MeInfo({required this.userId, required this.name});
+
+  factory MeInfo.fromJson(Map<String, dynamic> json) {
+    return MeInfo(
+      userId: json['user_id'] as String? ?? '',
+      name: json['name'] as String? ?? '',
+    );
+  }
+
+  final String userId;
+  final String name;
+}
+
 class ApiException implements Exception {
   ApiException(this.statusCode, this.message);
 
@@ -128,6 +142,18 @@ class ClipApi {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Who this token belongs to (GET /me). Throws [ApiException] (401 for
+  /// a bad token, 404 on servers too old to have /me).
+  Future<MeInfo> me() async {
+    final res = await http
+        .get(Uri.parse('$baseUrl/me'), headers: _headers)
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) {
+      return MeInfo.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
   }
 
   /// Ask the server for a fresh token (no auth needed, auto-issued).

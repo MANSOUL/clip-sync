@@ -41,6 +41,12 @@ void main() {
     expect(grant.name, isEmpty);
   });
 
+  test('MeInfo.fromJson parses an identity', () {
+    final me = MeInfo.fromJson({'user_id': 'u_abc', 'name': '小红'});
+    expect(me.userId, 'u_abc');
+    expect(me.name, '小红');
+  });
+
   test('hashOf matches sha256 of the utf8 bytes', () {
     // echo -n "hello" | sha256sum
     expect(

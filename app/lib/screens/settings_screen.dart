@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../settings_store.dart';
@@ -42,15 +44,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _save() async {
+    final oldToken = widget.settings.token;
+    final oldUrl = widget.settings.serverUrl;
     widget.settings.serverUrl = _serverCtrl.text.trim();
     widget.settings.token = _tokenCtrl.text.trim();
     widget.settings.deviceName = _deviceCtrl.text.trim();
     await widget.settings.save();
+    // Show the normalized URL (I13: a bare host:port gets http://).
+    _serverCtrl.text = widget.settings.serverUrl;
+    if (widget.settings.token != oldToken ||
+        widget.settings.serverUrl != oldUrl) {
+      // Token or server changed (B5): drop the previous user's state
+      // before adopting, so old clips never show under the new token.
+      await widget.sync.resetForTokenChange();
+    }
+    await widget.sync.adoptServerState();
+    // Verify a manually pasted token (B6): /me tells us who it belongs
+    // to; a bad token clears the displayed name.
+    await widget.sync.verifyIdentity();
+    await widget.sync.refreshHistory();
     if (mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('已保存')));
+      setState(() {}); // refresh the "当前用户" line
     }
-    await widget.sync.adoptServerState();
   }
 
   Future<void> _test() async {
@@ -75,6 +92,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     widget.settings.serverUrl = _serverCtrl.text.trim();
     widget.settings.deviceName = _deviceCtrl.text.trim();
     await widget.settings.save();
+    _serverCtrl.text = widget.settings.serverUrl;
     final err = await widget.sync.requestToken(_nameCtrl.text.trim());
     if (!mounted) return;
     setState(() {
@@ -129,6 +147,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 24),
+          if (Platform.isMacOS || Platform.isWindows) ...[
+            SwitchListTile(
+              title: const Text('桌面自动同步'),
+              subtitle: const Text('关闭后只在点“立即同步”时同步'),
+              value: widget.settings.autoSync,
+              onChanged: (v) async {
+                widget.settings.autoSync = v;
+                await widget.settings.save();
+                if (v) {
+                  widget.sync.startAutoSync();
+                } else {
+                  widget.sync.stopAutoSync();
+                }
+                setState(() {});
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
           Text('还没有 token？', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
           TextField(

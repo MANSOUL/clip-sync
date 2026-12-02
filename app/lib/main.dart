@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -6,6 +7,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'screens/home_screen.dart';
 import 'settings_store.dart';
+import 'share_intent.dart';
 import 'sync_service.dart';
 
 bool get isDesktop => Platform.isMacOS || Platform.isWindows;
@@ -15,7 +17,7 @@ Future<void> main() async {
   final settings = SettingsStore();
   await settings.load();
   final sync = SyncService(settings);
-  await sync.adoptServerState();
+  final shareIntent = ShareIntent();
 
   if (isDesktop) {
     await windowManager.ensureInitialized();
@@ -35,16 +37,41 @@ Future<void> main() async {
     // Closing the window hides it to the tray instead of quitting.
     await windowManager.setPreventClose(true);
     await _initTray(sync);
-    sync.startAutoSync();
-  } else {
-    // Mobile: sync once when the app opens, then keep polling the server
-    // while the app is in the foreground. No background clipboard
-    // reading — both Android and iOS forbid it.
-    await sync.syncNow();
-    sync.startServerPoll();
   }
 
   runApp(ClipSyncApp(settings: settings, sync: sync));
+
+  // B11: the first sync runs AFTER the first frame, so a slow network
+  // never leaves the app on a black screen (each call times out at 5s).
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(_initialSync(sync, shareIntent, isDesktop));
+  });
+}
+
+/// First sync once the UI is up: adopt the server state, then start the
+/// platform's background sync. Shared text (Android share menu) is
+/// handled after adopt so it can't clobber unseen server state.
+Future<void> _initialSync(
+    SyncService sync, ShareIntent shareIntent, bool desktop) async {
+  if (desktop) {
+    await sync.adoptServerState();
+    await sync.refreshHistory();
+    sync.startAutoSync();
+  } else {
+    await sync.adoptServerState();
+    await sync.syncNow();
+    await sync.refreshHistory();
+    sync.startServerPoll();
+  }
+  // Texts shared in while the app is already running (Android).
+  shareIntent.setListener((text) {
+    unawaited(sync.shareText(text));
+  });
+  await shareIntent.notifyReady();
+  final initial = await shareIntent.getInitialText();
+  if (initial != null && initial.isNotEmpty) {
+    await sync.shareText(initial);
+  }
 }
 
 class _WindowListener extends WindowListener {

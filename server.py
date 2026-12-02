@@ -12,6 +12,8 @@
   还没有任何内容时返回 204。
 - GET /history?limit=20 -> 最近的若干条，新在前（恢复旧剪切内容用）。
 - GET /health -> {"ok": true}（不鉴权，不泄露内容，只报存活）。
+- GET /me -> {"user_id", "name"}（鉴权；客户端用它校验手动粘贴的
+  token 属于谁，token 无效时 401）。
 - POST /request-token {"name": "昵称（可选）", "device": "mac"}
   -> {"user_id", "token", "name"}（不鉴权，自动发 token；限速防滥用）。
 
@@ -337,6 +339,9 @@ class Handler(BaseHTTPRequestHandler):
         user = self._authed_user()
         if user is None:
             return self._send(401, {"error": "unauthorized"})
+        if parsed.path == "/me":
+            return self._send(200, {"user_id": user["user_id"],
+                                    "name": user["name"]})
         store = MANAGER.store_for(user["user_id"])
         if parsed.path == "/clip":
             cur = store.latest()

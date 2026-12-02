@@ -71,6 +71,20 @@ class TestClipSync(unittest.TestCase):
         self.assertEqual(
             self.req("POST", "/clip", {"text": "x"}, token=None)[0], 401)
 
+    def test_me_returns_identity(self):
+        code, body = self.req("GET", "/me")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["user_id"], "owner")
+        grant = self._request_token("查身份")
+        code, body = self.req("GET", "/me", token=grant["token"])
+        self.assertEqual(code, 200)
+        self.assertEqual(body["user_id"], grant["user_id"])
+        self.assertEqual(body["name"], "查身份")
+
+    def test_me_401_without_token(self):
+        self.assertEqual(self.req("GET", "/me", token=None)[0], 401)
+        self.assertEqual(self.req("GET", "/me", token="nope")[0], 401)
+
     def test_wrong_token_is_401(self):
         self.assertEqual(self.req("GET", "/clip", token="nope")[0], 401)
 
