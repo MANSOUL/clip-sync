@@ -20,7 +20,7 @@ import UIKit
     // bridge itself has no binaryMessenger member.
     let channel = FlutterMethodChannel(
       name: "clip_sync/clipboard",
-      binaryMessenger: engineBridge.applicationRegistrar.messenger)
+      binaryMessenger: engineBridge.applicationRegistrar.messenger())
     channel.setMethodCallHandler { call, result in
       switch call.method {
       case "getClipboardImage":
