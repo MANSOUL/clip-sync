@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'api.dart';
 import 'clipboard_listener.dart';
+import 'pairing.dart';
 import 'settings_store.dart';
 
 enum SyncStatus { idle, syncing, ok, error, unconfigured }
@@ -591,6 +592,53 @@ class SyncService extends ChangeNotifier {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Join from a scanned QR pairing code (Phase 1).
+  ///
+  /// Verify FIRST: GET /me against the scanned server + token. Nothing
+  /// is written until the server confirms who the token belongs to, so
+  /// a wrong, expired, or someone else's code can never leave partial
+  /// state behind — the caller keeps whatever it had.
+  /// Returns null on success, or a plain-language error message.
+  Future<String?> joinViaQr(PairingPayload payload, {ClipApi? api}) async {
+    final checkApi = api ??
+        ClipApi(
+          baseUrl: payload.server.replaceAll(RegExp(r'/+$'), ''),
+          token: payload.token,
+        );
+    MeInfo me;
+    try {
+      me = await checkApi.me();
+    } on ApiException catch (e) {
+      if (e.statusCode == 401) {
+        return '这个二维码的 token 无效，可能已过期或属于别人';
+      }
+      if (e.statusCode == 404) {
+        return '服务器太旧，不支持扫码配对，请先升级服务端';
+      }
+      return '验证失败：${friendlyError(e)}';
+    } catch (_) {
+      return '连不上二维码里的服务器，请检查网络';
+    }
+    // Verified: adopt. Reset first (B5) so the previous user's state
+    // never leaks into the new account.
+    final oldToken = settings.token;
+    final oldUrl = settings.serverUrl;
+    settings.serverUrl = SettingsStore.normalizeServerUrl(payload.server);
+    settings.token = payload.token;
+    settings.userId = me.userId;
+    settings.userName = me.name;
+    await settings.save();
+    if (payload.token != oldToken || settings.serverUrl != oldUrl) {
+      await resetForTokenChange();
+    }
+    if (payload.name.isNotEmpty) {
+      await settings.addPairedDevice(payload.name);
+    }
+    await adoptServerState();
+    await refreshHistory();
+    return null;
   }
 
   /// Ask the server for a fresh token and adopt it.
