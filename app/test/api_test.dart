@@ -60,11 +60,56 @@ void main() {
     expect(grant.name, '小明');
   });
 
-  test('TokenGrant.fromJson tolerates missing fields', () {
-    final grant = TokenGrant.fromJson({});
-    expect(grant.userId, isEmpty);
+  test('TokenGrant.fromJson parses the Phase 3 device_id', () {
+    final grant = TokenGrant.fromJson({
+      'user_id': 'u_abc12345',
+      'token': 'tok-xyz',
+      'name': '小明',
+      'device_id': 'dev_1',
+    });
+    expect(grant.deviceId, 'dev_1');
+  });
+
+  test('DeviceInfo.fromJson parses a device', () {
+    final device = DeviceInfo.fromJson({
+      'device_id': 'dev_abc',
+      'device': 'mac',
+      'created_at': '2026-12-01T00:00:00+00:00',
+      'last_seen': '2026-12-04T00:00:00+00:00',
+      'is_current': true,
+    });
+    expect(device.deviceId, 'dev_abc');
+    expect(device.device, 'mac');
+    expect(device.isCurrent, isTrue);
+    expect(device.lastActive, '2026-12-04T00:00:00+00:00');
+  });
+
+  test('DeviceInfo.fromJson falls back to created_at for lastActive', () {
+    final device = DeviceInfo.fromJson({
+      'device_id': 'dev_x',
+      'device': 'phone',
+      'created_at': '2026-12-01T00:00:00+00:00',
+    });
+    expect(device.lastActive, '2026-12-01T00:00:00+00:00');
+    expect(device.isCurrent, isFalse);
+  });
+
+  test('DeviceTokenGrant.fromJson parses a device token grant', () {
+    final grant = DeviceTokenGrant.fromJson({
+      'token': 'tok-new',
+      'device_id': 'dev_2',
+      'user_id': 'u_abc',
+    });
+    expect(grant.token, 'tok-new');
+    expect(grant.deviceId, 'dev_2');
+    expect(grant.userId, 'u_abc');
+  });
+
+  test('DeviceTokenGrant.fromJson tolerates missing fields', () {
+    final grant = DeviceTokenGrant.fromJson({});
     expect(grant.token, isEmpty);
-    expect(grant.name, isEmpty);
+    expect(grant.deviceId, isEmpty);
+    expect(grant.userId, isEmpty);
   });
 
   test('MeInfo.fromJson parses an identity', () {

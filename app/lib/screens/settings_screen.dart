@@ -2,11 +2,24 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../api.dart';
 import '../pairing.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
+import 'privacy_screen.dart';
 import 'qr_scan_screen.dart';
 import 'qr_show_screen.dart';
+
+/// Server timestamps are ISO strings; show them short, in local time.
+String _shortTs(String ts) {
+  if (ts.isEmpty) return '';
+  final parsed = DateTime.tryParse(ts);
+  if (parsed == null) return ts;
+  final local = parsed.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${local.year}-${two(local.month)}-${two(local.day)} '
+      '${two(local.hour)}:${two(local.minute)}';
+}
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.settings, required this.sync});
@@ -31,6 +44,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _joining = false;
   bool _rotating = false;
 
+  // Phase 3 device management.
+  List<DeviceInfo>? _devices;
+  bool _loadingDevices = false;
+  String? _devicesError;
+  String? _revokingId;
+  bool _rotatingToken = false;
+  bool _clearing = false;
+  bool _deleting = false;
+
   @override
   void initState() {
     super.initState();
@@ -39,6 +61,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _deviceCtrl = TextEditingController(text: widget.settings.deviceName);
     _nameCtrl = TextEditingController(text: widget.settings.userName);
     _pasteCtrl = TextEditingController();
+    if (widget.settings.isConfigured) _loadDevices();
   }
 
   @override
@@ -71,6 +94,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // to; a bad token clears the displayed name.
     await widget.sync.verifyIdentity();
     await widget.sync.refreshHistory();
+    await _loadDevices();
     if (mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('已保存')));
@@ -113,6 +137,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _applyResult = err;
       }
     });
+    if (err == null) await _loadDevices();
   }
 
   Future<void> _showQr() async {
@@ -151,6 +176,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('配对码加入成功，开始同步')),
       );
+      await _loadDevices();
       setState(() {});
     } else {
       ScaffoldMessenger.of(context)
@@ -223,8 +249,385 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('扫码加入成功，开始同步')),
       );
+      await _loadDevices();
       setState(() {}); // refresh the paired-devices list
     }
+  }
+
+  // ---- Phase 3: device management, privacy ----
+
+  Future<void> _loadDevices() async {
+    if (!widget.settings.isConfigured) return;
+    setState(() {
+      _loadingDevices = true;
+      _devicesError = null;
+    });
+    final devices = await widget.sync.loadDevices();
+    if (!mounted) return;
+    setState(() {
+      _loadingDevices = false;
+      if (devices == null) {
+        _devicesError = widget.sync.statusMessage.isNotEmpty
+            ? widget.sync.statusMessage
+            : '加载设备列表失败';
+      } else {
+        _devices = devices;
+      }
+    });
+  }
+
+  Widget _deviceRow(DeviceInfo device) {
+    final revoking = _revokingId == device.deviceId;
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(device.device + (device.isCurrent ? ' · 本机' : '')),
+      subtitle: Text(
+        device.lastActive.isNotEmpty
+            ? '最近活跃：${_shortTs(device.lastActive)}'
+            : '从未活跃',
+      ),
+      trailing: device.isCurrent
+          ? null
+          : PopupMenuButton<String>(
+              enabled: !revoking,
+              onSelected: (value) {
+                if (value == 'revoke') {
+                  _revokeDevice(device);
+                } else if (value == 'lost') {
+                  _lostDevice(device);
+                }
+              },
+              itemBuilder: (context) => const [
+                PopupMenuItem(value: 'revoke', child: Text('吊销')),
+                PopupMenuItem(value: 'lost', child: Text('设备丢失…')),
+              ],
+            ),
+    );
+  }
+
+  /// Revoke one device, with two confirmations. The current device
+  /// has no menu — the server would 400 it anyway.
+  Future<void> _revokeDevice(DeviceInfo device) async {
+    final first = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('吊销「${device.device}」？'),
+        content: const Text(
+          '这台设备将立即无法再同步，之前的内容不受影响。'
+          '如果只是暂时不用，之后重新扫码配对即可。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('继续'),
+          ),
+        ],
+      ),
+    );
+    if (first != true || !mounted) return;
+    final second = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('最后确认'),
+        content: Text('确定吊销「${device.device}」吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认吊销'),
+          ),
+        ],
+      ),
+    );
+    if (second != true || !mounted) return;
+    setState(() => _revokingId = device.deviceId);
+    final err = await widget.sync.revokeDevice(device.deviceId);
+    if (!mounted) return;
+    setState(() => _revokingId = null);
+    if (err == null) {
+      await _loadDevices();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已吊销「${device.device}」')),
+      );
+    } else {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  /// Lost-device wizard (plan §2.5): revoke the device's token first,
+  /// then rotate the master key. Both steps are required — the revoke
+  /// cuts the server connection, the rotation makes old ciphertext
+  /// unreadable. If the revoke succeeds but the rotation fails, say so
+  /// plainly: the dangerous part is done, the key still needs rotating.
+  Future<void> _lostDevice(DeviceInfo device) async {
+    final first = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('「${device.device}」丢了？'),
+        content: const Text(
+          '会做两件事：\n'
+          '1. 吊销这台设备的登录，它立即无法再同步；\n'
+          '2. 轮换加密密钥，旧的加密历史将无法再解密，'
+          '其他设备需要重新扫码配对。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('继续'),
+          ),
+        ],
+      ),
+    );
+    if (first != true || !mounted) return;
+    final second = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('最后确认'),
+        content: Text('确定按上面两步处理「${device.device}」吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认处理'),
+          ),
+        ],
+      ),
+    );
+    if (second != true || !mounted) return;
+    setState(() => _revokingId = device.deviceId);
+    final err = await widget.sync.revokeDevice(device.deviceId);
+    if (!mounted) return;
+    if (err != null) {
+      setState(() => _revokingId = null);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(err)));
+      return;
+    }
+    final keyErr = await widget.sync.rotateKey();
+    if (!mounted) return;
+    setState(() => _revokingId = null);
+    await _loadDevices();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          keyErr == null
+              ? '已吊销「${device.device}」，加密密钥已轮换'
+              : '已吊销「${device.device}」，但密钥轮换失败：$keyErr，'
+                  '请稍后在“端到端加密”里手动重置',
+        ),
+      ),
+    );
+    setState(() {});
+  }
+
+  /// Rotate this device's token (one confirmation: the old token dies
+  /// at once, but the renewal is transparent to this device and
+  /// other devices are unaffected).
+  Future<void> _rotateToken() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('轮换本机 Token？'),
+        content: const Text(
+          '会生成一个新的 token，旧的立即失效。'
+          '本机自动用新 token 继续同步，其他设备不受影响。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认轮换'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _rotatingToken = true);
+    final err = await widget.sync.rotateToken();
+    if (!mounted) return;
+    setState(() => _rotatingToken = false);
+    if (err == null) {
+      _tokenCtrl.text = widget.settings.token;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Token 已轮换')));
+    } else {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  /// Clear the server history, with two confirmations. The local
+  /// clipboard is untouched, and the cleared content is not re-pushed.
+  Future<void> _clearHistory() async {
+    final first = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清空服务器历史？'),
+        content: const Text(
+          '服务器上的全部历史和当前内容都会被删除，本机剪贴板不受影响。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('继续'),
+          ),
+        ],
+      ),
+    );
+    if (first != true || !mounted) return;
+    final second = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('最后确认'),
+        content: const Text('确定清空吗？这个操作不可恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (second != true || !mounted) return;
+    setState(() => _clearing = true);
+    final deleted = await widget.sync.clearHistory();
+    if (!mounted) return;
+    setState(() => _clearing = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(deleted == null
+            ? widget.sync.statusMessage
+            : '服务器历史已清空（$deleted 条）'),
+      ),
+    );
+    setState(() {});
+  }
+
+  /// Delete the whole account: two confirmations, the second one
+  /// requires typing the nickname (or user id when no nickname was
+  /// set). The server enforces the match; a mismatch fails closed
+  /// and nothing is deleted anywhere.
+  Future<void> _deleteAccount() async {
+    final first = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('注销账号？'),
+        content: const Text(
+          '会删除服务器上的全部数据：剪贴板历史、当前内容、所有设备'
+          '的登录，以及这个账号本身。本地的 token 和加密密钥也会'
+          '一起清除。这个操作不可恢复。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('继续'),
+          ),
+        ],
+      ),
+    );
+    if (first != true || !mounted) return;
+    final expected = widget.settings.userName.isNotEmpty
+        ? widget.settings.userName
+        : widget.settings.userId;
+    final typedCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text('输入昵称确认注销'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(expected.isNotEmpty
+                      ? '输入「$expected」确认注销账号：'
+                      : '输入你的昵称确认注销账号：'),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: typedCtrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setDialogState(() {}),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: typedCtrl.text.trim().isEmpty
+                      ? null
+                      : () => Navigator.of(context).pop(true),
+                  child: const Text('确认注销'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    final typed = typedCtrl.text.trim();
+    typedCtrl.dispose();
+    if (confirmed != true || !mounted) return;
+    setState(() => _deleting = true);
+    final err = await widget.sync.deleteAccount(typed);
+    if (!mounted) return;
+    setState(() => _deleting = false);
+    if (err == null) {
+      _tokenCtrl.text = '';
+      _nameCtrl.text = '';
+      setState(() => _devices = []);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('账号已注销，本地数据已清除')),
+      );
+    } else {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  Future<void> _showPrivacy() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const PrivacyScreen()),
+    );
   }
 
   @override
@@ -336,6 +739,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
             },
           ),
           const SizedBox(height: 24),
+          Text('我的设备', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          const Text(
+            '同一个账号可以在多台设备上用，每台设备有自己的 token。'
+            '丢了设备就先吊销它的 token，再轮换加密密钥。',
+          ),
+          const SizedBox(height: 8),
+          if (!configured) ...[
+            const Text('先申请或填写 token，才能看到设备列表。'),
+          ] else if (_loadingDevices) ...[
+            const Center(child: CircularProgressIndicator()),
+          ] else if (_devicesError != null) ...[
+            Text(_devicesError!, style: const TextStyle(color: Colors.red)),
+            const SizedBox(height: 8),
+            OutlinedButton(
+              onPressed: _loadDevices,
+              child: const Text('重试'),
+            ),
+          ] else if (_devices != null) ...[
+            ..._devices!.map(_deviceRow),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _loadDevices,
+                    child: const Text('刷新设备列表'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _rotatingToken ? null : _rotateToken,
+                    child: Text(_rotatingToken ? '轮换中…' : '轮换本机 Token'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 24),
           Text('手动填写（高级设置）',
               style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 12),
@@ -434,6 +877,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 12),
             Text(_testResult!),
           ],
+          const SizedBox(height: 24),
+          Text('隐私与数据', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          const Text(
+            '服务器只存密文，每人最多保留最近 100 条、最长 30 天，'
+            '过期自动删除。审计日志只记动作，不记内容。',
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton(
+              onPressed: _showPrivacy,
+              child: const Text('查看隐私政策'),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton(
+              onPressed: configured && !_clearing ? _clearHistory : null,
+              child: Text(_clearing ? '清空中…' : '清空服务器历史'),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton(
+              onPressed: configured && !_deleting ? _deleteAccount : null,
+              child: Text(_deleting ? '注销中…' : '注销账号'),
+            ),
+          ),
           const SizedBox(height: 24),
           const Text(
             '手机端（安卓 / iPhone）每次打开 app 会自动同步一次，'

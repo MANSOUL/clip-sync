@@ -442,3 +442,298 @@ class TestClipSyncV2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPrivacyPhase3(unittest.TestCase):
+    """阶段 3 隐私闭环：多设备 Token、吊销/轮换、清空、注销、30 天保留、
+    审计日志、写操作限速。
+
+    独立服务器 + 独立数据目录；类内共享一个 manager（/request-token
+    限速放宽到 100/小时，写操作限速放宽到 1000/小时，免得测试之间
+    互相挤占额度——限速本身由单独的测试用小额度 manager 覆盖）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="clip-sync-test-p3-")
+        srv.MANAGER = srv.StoreManager(
+            Path(tmp), owner_token="test-token",
+            rate_limit=100, mutation_rate_limit=1000)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever,
+                         daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def req(self, method, path, body=None, token="test-token"):
+        return _req(self.port, method, path, body, token)
+
+    def _request_token(self, name="隐私用户", device="phone"):
+        code, body = self.req("POST", "/request-token",
+                              {"name": name, "device": device}, token=None)
+        self.assertEqual(code, 201, body)
+        self.assertTrue(body["user_id"].startswith("u_"))
+        self.assertTrue(len(body["token"]) >= 32)
+        self.assertEqual(body["name"], name)
+        self.assertTrue(body.get("device_id", "").startswith("dev_"))
+        return body
+
+    def _device_token(self, token, device="mac"):
+        code, body = self.req("POST", "/token/device",
+                              {"device": device}, token=token)
+        self.assertEqual(code, 201, body)
+        self.assertTrue(body["token"] != token)
+        self.assertTrue(body["device_id"].startswith("dev_"))
+        return body
+
+    def test_devices_lists_devices_and_marks_current(self):
+        grant = self._request_token("设备列表", device="phone")
+        tok1 = grant["token"]
+        dev = self._device_token(tok1, device="mac")
+        tok2 = dev["token"]
+        code, body = self.req("GET", "/devices", token=tok1)
+        self.assertEqual(code, 200)
+        devices = body["devices"]
+        self.assertEqual(len(devices), 2)
+        mine = [d for d in devices if d["is_current"]]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["device"], "phone")
+        self.assertEqual({d["device"] for d in devices}, {"phone", "mac"})
+        # 设备列表里绝不能出现 token 本身。
+        dumped = json.dumps(body)
+        self.assertNotIn(tok1, dumped)
+        self.assertNotIn(tok2, dumped)
+        # 另一台设备看自己是本机。
+        code, body = self.req("GET", "/devices", token=tok2)
+        mine = [d for d in body["devices"] if d["is_current"]]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["device"], "mac")
+        self.assertEqual(self.req("GET", "/devices", token=None)[0], 401)
+
+    def test_device_token_shares_the_same_user(self):
+        grant = self._request_token("同用户", device="phone")
+        tok1 = grant["token"]
+        dev = self._device_token(tok1, device="mac")
+        tok2 = dev["token"]
+        self.req("POST", "/clip", {"text": "设备二写的"}, token=tok2)
+        _, got = self.req("GET", "/clip", token=tok1)
+        self.assertEqual(got["text"], "设备二写的")
+        # 别的用户看不到。
+        other = self._request_token("别人", device="win")
+        _, body = self.req("GET", "/history?limit=100",
+                           token=other["token"])
+        self.assertEqual(body["clips"], [])
+
+    def test_revoke_kills_only_that_device(self):
+        grant = self._request_token("吊销", device="phone")
+        tok1 = grant["token"]
+        dev = self._device_token(tok1, device="mac")
+        tok2, dev2 = dev["token"], dev["device_id"]
+        # 不存在的设备 -> 404；自己的当前设备 -> 400；不鉴权 -> 401。
+        self.assertEqual(self.req(
+            "POST", "/token/revoke", {"device_id": "dev_nope"},
+            token=tok1)[0], 404)
+        _, body = self.req("GET", "/devices", token=tok1)
+        mine = [d for d in body["devices"] if d["is_current"]][0]
+        self.assertEqual(self.req(
+            "POST", "/token/revoke", {"device_id": mine["device_id"]},
+            token=tok1)[0], 400)
+        self.assertEqual(self.req(
+            "POST", "/token/revoke", {"device_id": dev2},
+            token=None)[0], 401)
+        # 吊销第二台：它立刻 401，第一台不受影响。
+        code, body = self.req("POST", "/token/revoke",
+                              {"device_id": dev2}, token=tok1)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["revoked"], dev2)
+        self.assertEqual(self.req("GET", "/me", token=tok2)[0], 401)
+        self.assertEqual(self.req("GET", "/me", token=tok1)[0], 200)
+        # 再吊一次 -> 404。
+        self.assertEqual(self.req(
+            "POST", "/token/revoke", {"device_id": dev2},
+            token=tok1)[0], 404)
+
+    def test_rotate_invalidates_old_token(self):
+        grant = self._request_token("轮换", device="phone")
+        tok1 = grant["token"]
+        code, body = self.req("POST", "/token/rotate", {}, token=tok1)
+        self.assertEqual(code, 200, body)
+        tok2 = body["token"]
+        self.assertNotEqual(tok2, tok1)
+        self.assertEqual(body["device_id"], grant["device_id"])
+        self.assertEqual(self.req("GET", "/me", token=tok1)[0], 401)
+        code, body = self.req("GET", "/me", token=tok2)
+        self.assertEqual(code, 200)
+        self.assertEqual(body["user_id"], grant["user_id"])
+        # 再轮换一次：新 token 继续可用。
+        code, body = self.req("POST", "/token/rotate", {}, token=tok2)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(self.req("GET", "/me", token=tok2)[0], 401)
+        self.assertEqual(self.req("GET", "/me", token=body["token"])[0],
+                         200)
+        self.assertEqual(
+            self.req("POST", "/token/rotate", {}, token=None)[0], 401)
+
+    def test_clear_history_empties_and_counts(self):
+        grant = self._request_token("清空", device="phone")
+        tok = grant["token"]
+        for text in ("一", "二", "三"):
+            self.req("POST", "/clip", {"text": text}, token=tok)
+        code, body = self.req("DELETE", "/history", token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["deleted"], 3)
+        self.assertEqual(self.req("GET", "/clip", token=tok)[0], 204)
+        _, hist = self.req("GET", "/history?limit=100", token=tok)
+        self.assertEqual(hist["clips"], [])
+        code, body = self.req("DELETE", "/history", token=tok)
+        self.assertEqual(body["deleted"], 0)
+        self.assertEqual(self.req("DELETE", "/history", token=None)[0],
+                         401)
+        # 清空不动迁移标记：v2 用户清空后仍拒绝 v1 写入。
+        env = TestClipSyncV2._envelope("clr")
+        self.req("POST", "/clip", env, token=tok)
+        code, body = self.req("POST", "/migrate",
+                              {"clips": [env]}, token=tok)
+        self.assertEqual(code, 200, body)
+        self.req("DELETE", "/history", token=tok)
+        self.assertEqual(self.req(
+            "POST", "/clip", {"text": "还想写明文"}, token=tok)[0], 409)
+
+    def test_delete_account_removes_everything(self):
+        grant = self._request_token("注销我", device="phone")
+        tok = grant["token"]
+        uid = grant["user_id"]
+        self.req("POST", "/clip", {"text": "待删"}, token=tok)
+        # 昵称不对：400，数据原样不动。
+        self.assertEqual(self.req(
+            "DELETE", "/account", {"name": "不对"}, token=tok)[0], 400)
+        self.assertEqual(self.req("GET", "/clip", token=tok)[0], 200)
+        # 昵称对上：200，数据目录与注册记录全消失。
+        code, body = self.req("DELETE", "/account",
+                              {"name": "注销我"}, token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["deleted"], uid)
+        self.assertFalse((srv.MANAGER.dir / "users" / uid).exists())
+        self.assertNotIn(uid, srv.MANAGER.registry.user_ids())
+        self.assertEqual(self.req("GET", "/me", token=tok)[0], 401)
+        self.assertEqual(self.req(
+            "DELETE", "/account", {"name": "注销我"}, token=tok)[0], 401)
+
+    def test_delete_account_accepts_user_id_as_confirmation(self):
+        # 未设昵称的账号：填 user_id 也能确认注销。
+        grant = self._request_token("", device="phone")
+        tok = grant["token"]
+        code, body = self.req("DELETE", "/account",
+                              {"name": grant["user_id"]}, token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["deleted"], grant["user_id"])
+
+    def test_retention_drops_items_older_than_30_days(self):
+        from datetime import datetime, timedelta, timezone
+        tmp = Path(tempfile.mkdtemp(prefix="clip-sync-test-ttl-"))
+        old_ts = (datetime.now(timezone.utc)
+                  - timedelta(days=40)).isoformat(timespec="seconds")
+        fresh_ts = (datetime.now(timezone.utc)
+                    - timedelta(days=2)).isoformat(timespec="seconds")
+        rows = [
+            {"id": "old1", "hash": "h-old", "text": "old text",
+             "device": "a", "ts": old_ts},
+            {"id": "new1", "hash": "h-new", "text": "fresh text",
+             "device": "a", "ts": fresh_ts},
+        ]
+        (tmp / "history.jsonl").write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding="utf-8")
+        (tmp / "current.json").write_text(
+            json.dumps(rows[0], ensure_ascii=False), encoding="utf-8")
+        store = srv.Store(tmp)
+        self.assertEqual(len(store.history), 2)  # 加载时不过期
+        store.push("brand new", "a")  # 写入时顺手清掉过期的
+        texts = [c["text"] for c in store.history]
+        self.assertNotIn("old text", texts)
+        self.assertIn("fresh text", texts)
+        self.assertIn("brand new", texts)
+        # current 本来是那条过期旧记录：退到剩下最新的一条。
+        self.assertEqual(store.latest()["text"], "brand new")
+
+    def test_retention_keeps_unparseable_timestamps(self):
+        tmp = Path(tempfile.mkdtemp(prefix="clip-sync-test-ttl2-"))
+        row = {"id": "u1", "hash": "h-u", "text": "怪时间",
+               "device": "a", "ts": "not-a-date"}
+        (tmp / "history.jsonl").write_text(
+            json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        (tmp / "current.json").write_text(
+            json.dumps(row, ensure_ascii=False), encoding="utf-8")
+        store = srv.Store(tmp)
+        store.push("new one", "a")
+        texts = [c["text"] for c in store.history]
+        self.assertIn("怪时间", texts)
+
+    def test_audit_log_records_writes_without_content(self):
+        grant = self._request_token("审计", device="phone")
+        tok1 = grant["token"]
+        uid = grant["user_id"]
+        dev = self._device_token(tok1, device="mac")
+        self.req("POST", "/token/revoke",
+                 {"device_id": dev["device_id"]}, token=tok1)
+        code, body = self.req("POST", "/token/rotate", {}, token=tok1)
+        tok1 = body["token"]
+        self.req("POST", "/clip", {"text": "审计内容绝不能进日志"},
+                 token=tok1)
+        self.req("DELETE", "/history", token=tok1)
+        self.req("DELETE", "/account", {"name": "审计"}, token=tok1)
+        audit = srv.MANAGER.dir / "audit.jsonl"
+        self.assertTrue(audit.exists())
+        lines = [json.loads(x) for x in
+                 audit.read_text(encoding="utf-8").splitlines()
+                 if x.strip()]
+        actions = [x["action"] for x in lines
+                   if x["user_id"] == uid]
+        self.assertEqual(actions, [
+            "token_device_issued", "token_revoke", "token_rotate",
+            "history_clear", "account_delete"])
+        dumped = audit.read_text(encoding="utf-8")
+        self.assertNotIn("审计内容绝不能进日志", dumped)
+        self.assertNotIn("cipher", dumped)
+
+    def test_mutation_rate_limit(self):
+        old = srv.MANAGER
+        srv.MANAGER = _fresh_manager(mutation_rate_limit=2)
+        try:
+            tok = "test-token"
+            for _ in range(2):
+                code, body = self.req("POST", "/token/rotate", {},
+                                      token=tok)
+                self.assertEqual(code, 200, body)
+                tok = body["token"]
+            code, body = self.req("POST", "/token/rotate", {}, token=tok)
+            self.assertEqual(code, 429)
+        finally:
+            srv.MANAGER = old
+
+    def test_owner_token_no_resurrection(self):
+        # 主人轮换 Token 后重启：旧的 env token 不复活，新 token
+        # 继续可用（阶段 3 注册表改动的核心回归）。
+        old = srv.MANAGER
+        tmp = tempfile.mkdtemp(prefix="clip-sync-test-owner-rot-")
+        try:
+            srv.MANAGER = srv.StoreManager(Path(tmp),
+                                           owner_token="test-token")
+            code, body = self.req("POST", "/token/rotate", {})
+            self.assertEqual(code, 200, body)
+            new_token = body["token"]
+            self.assertNotEqual(new_token, "test-token")
+            # 模拟重启：同一数据目录再建一个 manager。
+            srv.MANAGER = srv.StoreManager(Path(tmp),
+                                           owner_token="test-token")
+            self.assertEqual(
+                self.req("GET", "/me", token="test-token")[0], 401)
+            code, body = self.req("GET", "/me", token=new_token)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["user_id"], "owner")
+        finally:
+            srv.MANAGER = old

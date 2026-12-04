@@ -1,6 +1,8 @@
-# clip-sync：自己的四端剪切板同步（文字，v1）
+# clip-sync：自己的四端剪切板同步（文字，端到端加密）
 
 安卓手机、iPhone、Mac、Windows 之间共享剪切板，自己搭，不走第三方云。
+剪贴板内容在发出前已在设备上加密，服务器只存密文。隐私政策见
+`PRIVACY.md`（App 里设置 → 隐私与数据也能看）。
 
 ## 怎么工作的
 
@@ -18,6 +20,14 @@ iPhone ─┘  快捷指令点一下（推 + 拉）
   就能自动领一个（`POST /request-token`，不鉴权；每 IP 每小时最多 5 个，
   全站最多 200 个用户）。服务器 `CLIP_TOKEN` 是主人的 token，
   对应 `owner`，旧数据已自动迁进主人的目录。
+- 多设备：每台设备有自己的 token（扫码加入时自动换发）。设置 → 我的设备
+  里能看到所有设备、吊销任意一台、轮换本机 token；设备丢了就先吊销再
+  轮换加密密钥。接口：`GET /devices`、`POST /token/device`、
+  `POST /token/revoke`、`POST /token/rotate`。
+- 保留期：每人最多保留最近 100 条、最长 30 天，过期自动删除。设置 →
+  隐私与数据里能清空服务器历史（`DELETE /history`）和注销账号
+  （`DELETE /account`，删全部数据，不可恢复）。写操作记审计日志
+  （只记动作、账号、IP，不记内容）。
 - 防回环：每条剪切内容有 sha256 hash，客户端只在本地 hash 与“上次
   同步的 hash”不同时才推，拉到不同的 hash 才写剪贴板——A 推给 B，
   B 不会再原样推回来。
@@ -56,7 +66,9 @@ iPhone）打开 App 自动同步一次 + 手动“立即同步”——系统不
 - 看日志：`docker logs clip-sync`（日志只记请求行，不记剪切内容）。
 - 接口：`POST /clip`、`GET /clip?since=<hash>`、`GET /history?limit=20`、
   `GET /health`（不鉴权，只报存活）、`POST /request-token`（不鉴权，
-  自动发 token）。
+  自动发 token）、`GET /me`、`GET /devices`、`POST /token/device`、
+  `POST /token/revoke`、`POST /token/rotate`、`DELETE /history`、
+  `DELETE /account`。
 
 ## 各端安装
 
@@ -121,6 +133,6 @@ nohup python3 ~/clip-sync/clip-sync.py > ~/clip-sync.log 2>&1 &
 ## 以后再加（没做，别等）
 
 - 图片同步（各端剪切板图片 API 不一样，逐个接）。
-- https / 走 Tailscale 内网（现在是 http + token，内容在公网是明文，
-  但只有拿 token 才能读写；介意的话下一步就上 Tailscale）。
-- 剪切历史列表（服务器已有 `/history`，客户端还没做选旧条的界面）。
+- https / 走 Tailscale 内网（现在是 http + token，但内容在发出前已加密，
+  公网上只能看到密文；介意的话下一步就上 https）。
+- iOS 上架 App Store（需要 Apple Developer 账号）。

@@ -39,6 +39,7 @@ class SettingsStore {
   static const _kUserName = 'user_name';
   static const _kLastHash = 'last_sync_hash';
   static const _kToken = 'clip_sync_token';
+  static const _kDeviceId = 'device_id';
   static const _kMasterKey = 'clip_master_key';
   static const _kPairedDevices = 'paired_devices';
 
@@ -47,6 +48,13 @@ class SettingsStore {
   String serverUrl = defaultServerUrl;
   String deviceName = '';
   String token = '';
+
+  /// The server-side id of the device this token belongs to (Phase 3,
+  /// POST /token/device and /request-token return it). '' means
+  /// unknown — an old server, or a token pasted by hand. QR join uses
+  /// it to tell "this device already has its own token" (re-scan)
+  /// apart from "a new device joining".
+  String deviceId = '';
   String userId = '';
   String userName = '';
 
@@ -93,6 +101,7 @@ class SettingsStore {
     serverUrl = normalizeServerUrl(
         prefs.getString(_kServerUrl) ?? defaultServerUrl);
     deviceName = prefs.getString(_kDeviceName) ?? defaultDeviceName();
+    deviceId = prefs.getString(_kDeviceId) ?? '';
     userId = prefs.getString(_kUserId) ?? '';
     userName = prefs.getString(_kUserName) ?? '';
     lastHash = prefs.getString(_kLastHash) ?? '';
@@ -125,6 +134,13 @@ class SettingsStore {
       PairedDevice(name: trimmed, pairedAt: DateTime.now()),
       ...pairedDevices.where((d) => d.name != trimmed),
     ].take(10).toList();
+    await savePairedDevices();
+  }
+
+  /// Persist the paired-devices list (normally written by
+  /// addPairedDevice; deleteAccount clears it). Kept out of save()
+  /// because save() runs on every token/key write.
+  Future<void> savePairedDevices() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
       _kPairedDevices,
@@ -137,6 +153,7 @@ class SettingsStore {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kServerUrl, serverUrl.trim());
     await prefs.setString(_kDeviceName, deviceName.trim());
+    await prefs.setString(_kDeviceId, deviceId.trim());
     await prefs.setString(_kUserId, userId.trim());
     await prefs.setString(_kUserName, userName.trim());
     await prefs.setString(_kLastHash, lastHash);

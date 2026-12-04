@@ -25,6 +25,8 @@ class FakeClipApi extends ClipApi {
   ApiException? migrateError;
   MeInfo? meInfo;
   ApiException? meError;
+  int meCallCount = 0;
+  int failMeOnCall = 0; // 0 = never; N = fail the Nth me() call with 401
 
   Clip _clip(String text, String device) => Clip(
         id: 'id${pushedTexts.length}',
@@ -126,6 +128,10 @@ class FakeClipApi extends ClipApi {
 
   @override
   Future<MeInfo> me() async {
+    meCallCount++;
+    if (failMeOnCall > 0 && meCallCount == failMeOnCall) {
+      throw ApiException(401, '{"error": "unauthorized"}');
+    }
     if (meError != null) throw meError!;
     return meInfo ?? const MeInfo(userId: 'u_test', name: '测试');
   }
@@ -135,7 +141,70 @@ class FakeClipApi extends ClipApi {
     required String name,
     required String device,
   }) async {
-    return TokenGrant(userId: 'u_new', token: 'new-token', name: name);
+    return TokenGrant(
+        userId: 'u_new', token: 'new-token', name: name, deviceId: 'dev_1');
+  }
+
+  // ---- Phase 3 privacy closed loop ----
+
+  List<DeviceInfo> devices = [];
+  ApiException? devicesError;
+  String deviceToken = 'device-token-2';
+  ApiException? issueDeviceTokenError;
+  final List<String> issuedDevices = [];
+  final List<String> revokedDevices = [];
+  ApiException? revokeError;
+  String? rotatedToken;
+  ApiException? rotateError;
+  int rotateCalls = 0;
+  ApiException? clearError;
+  ApiException? deleteError;
+  final List<String> deletedAccounts = [];
+
+  @override
+  Future<List<DeviceInfo>> getDevices() async {
+    if (devicesError != null) throw devicesError!;
+    return List<DeviceInfo>.from(devices);
+  }
+
+  @override
+  Future<DeviceTokenGrant> issueDeviceToken({required String device}) async {
+    if (issueDeviceTokenError != null) throw issueDeviceTokenError!;
+    issuedDevices.add(device);
+    return DeviceTokenGrant(
+        token: deviceToken, deviceId: 'dev_2', userId: 'u_test');
+  }
+
+  @override
+  Future<void> revokeDevice(String deviceId) async {
+    if (revokeError != null) throw revokeError!;
+    revokedDevices.add(deviceId);
+    devices.removeWhere((d) => d.deviceId == deviceId);
+  }
+
+  @override
+  Future<DeviceTokenGrant> rotateToken() async {
+    if (rotateError != null) throw rotateError!;
+    rotateCalls++;
+    return DeviceTokenGrant(
+        token: rotatedToken ?? 'rotated-token',
+        deviceId: 'dev_1',
+        userId: 'u_test');
+  }
+
+  @override
+  Future<int> clearHistory() async {
+    if (clearError != null) throw clearError!;
+    final n = serverHistory.length;
+    serverClip = null;
+    serverHistory = [];
+    return n;
+  }
+
+  @override
+  Future<void> deleteAccount(String name) async {
+    if (deleteError != null) throw deleteError!;
+    deletedAccounts.add(name);
   }
 }
 
@@ -711,6 +780,299 @@ void main() {
       await sync.refreshHistory();
       expect(sync.history.map((c) => c.text), ['good one']);
       expect(sync.statusMessage, contains('无法解密'));
+    });
+  });
+
+  group('Phase 3 privacy closed loop', () {
+    test('loadDevices returns the server device list', () async {
+      api.devices = [
+        const DeviceInfo(
+          deviceId: 'dev_1',
+          device: 'phone',
+          createdAt: '2026-12-01T00:00:00+00:00',
+          lastSeen: '',
+          isCurrent: false,
+        ),
+        const DeviceInfo(
+          deviceId: 'dev_2',
+          device: 'mac',
+          createdAt: '2026-12-02T00:00:00+00:00',
+          lastSeen: '2026-12-04T00:00:00+00:00',
+          isCurrent: true,
+        ),
+      ];
+      final sync = SyncService(settings(), api: api);
+      final devices = await sync.loadDevices();
+      expect(devices, hasLength(2));
+      expect(devices!.firstWhere((d) => d.isCurrent).device, 'mac');
+      expect(devices.first.lastActive, '2026-12-01T00:00:00+00:00');
+    });
+
+    test('loadDevices fails closed on server errors', () async {
+      api.devicesError = ApiException(500, 'boom');
+      final sync = SyncService(settings(), api: api);
+      expect(await sync.loadDevices(), isNull);
+      expect(sync.statusMessage, isNotEmpty);
+    });
+
+    test('revokeDevice succeeds and removes the device', () async {
+      api.devices = [
+        const DeviceInfo(
+          deviceId: 'dev_2',
+          device: 'mac',
+          createdAt: '2026-12-02T00:00:00+00:00',
+          lastSeen: '',
+          isCurrent: false,
+        ),
+      ];
+      final sync = SyncService(settings(), api: api);
+      expect(await sync.revokeDevice('dev_2'), isNull);
+      expect(api.revokedDevices, ['dev_2']);
+      expect(api.devices, isEmpty);
+    });
+
+    test('revokeDevice reports a missing device plainly', () async {
+      api.revokeError = ApiException(404, 'not found');
+      final sync = SyncService(settings(), api: api);
+      final err = await sync.revokeDevice('dev_nope');
+      expect(err, contains('已经不在列表里'));
+      expect(api.revokedDevices, isEmpty);
+    });
+
+    test('revokeDevice refuses the current device', () async {
+      api.revokeError = ApiException(400, 'cannot revoke current device');
+      final sync = SyncService(settings(), api: api);
+      final err = await sync.revokeDevice('dev_mine');
+      expect(err, contains('不能吊销本机'));
+    });
+
+    test('rotateToken writes the new token to secure storage', () async {
+      api.rotatedToken = 'rotated-token-9';
+      final s = settings();
+      final sync = SyncService(s, api: api);
+      expect(await sync.rotateToken(), isNull);
+      expect(s.token, 'rotated-token-9');
+      expect(secureValues['clip_sync_token'], 'rotated-token-9');
+      expect(s.deviceId, 'dev_1');
+      expect(api.rotateCalls, 1);
+    });
+
+    test('rotateToken failure leaves the old token untouched', () async {
+      api.rotateError = ApiException(429, 'too many requests');
+      final s = settings();
+      final sync = SyncService(s, api: api);
+      final err = await sync.rotateToken();
+      expect(err, isNotNull);
+      expect(s.token, 'test-token');
+      expect(secureValues['clip_sync_token'], isNull);
+      expect(api.rotateCalls, 0);
+    });
+
+    test('clearHistory empties local state without re-pushing the clipboard',
+        () async {
+      final key = testKey();
+      await seedV2('one', key);
+      await seedV2('two', key);
+      await seedV2('three', key);
+      clipboard.text = 'three';
+      final sync = SyncService(
+          settingsWithKey(key,
+              lastHash: CryptoVault.fingerprint(key, 'three')),
+          api: api);
+      await sync.adoptServerState();
+      expect(sync.currentClip?.text, 'three');
+      api.pushedV2.clear(); // the seeds are not sync pushes
+      final deleted = await sync.clearHistory();
+      expect(deleted, 3);
+      expect(sync.currentClip, isNull);
+      expect(sync.history, isEmpty);
+      expect(sync.serverKnown, isTrue);
+      // The clipboard still holds the cleared text, but its
+      // fingerprint still matches _lastHash: the next tick must NOT
+      // re-push it.
+      await sync.syncNow();
+      expect(api.pushedV2, isEmpty);
+      expect(api.pushedTexts, isEmpty);
+    });
+
+    test('clearHistory failure keeps local state untouched', () async {
+      final key = testKey();
+      await seedV2('keep me', key);
+      clipboard.text = 'keep me';
+      final sync = SyncService(
+          settingsWithKey(key,
+              lastHash: CryptoVault.fingerprint(key, 'keep me')),
+          api: api);
+      await sync.adoptServerState();
+      api.clearError = ApiException(500, 'boom');
+      final deleted = await sync.clearHistory();
+      expect(deleted, isNull);
+      expect(sync.currentClip?.text, 'keep me');
+      expect(api.serverClip, isNotNull);
+    });
+
+    test('deleteAccount wipes token, key, identity and history locally',
+        () async {
+      final key = testKey();
+      await seedV2('mine', key);
+      clipboard.text = 'mine';
+      final s = settingsWithKey(key,
+          lastHash: CryptoVault.fingerprint(key, 'mine'))
+        ..userId = 'u_test'
+        ..userName = '测试';
+      final sync = SyncService(s, api: api);
+      await sync.adoptServerState();
+      sync.history = [serverClip('mine')];
+      expect(await sync.deleteAccount('测试'), isNull);
+      expect(s.token, isEmpty);
+      expect(s.userId, isEmpty);
+      expect(s.userName, isEmpty);
+      expect(s.masterKeyBase64, isEmpty);
+      expect(secureValues['clip_sync_token'], isNull);
+      expect(secureValues['clip_master_key'], isNull);
+      expect(sync.encryptionOn, isFalse);
+      expect(sync.currentClip, isNull);
+      expect(sync.history, isEmpty);
+      expect(sync.serverKnown, isFalse);
+      expect(sync.status, SyncStatus.unconfigured);
+      expect(api.deletedAccounts, ['测试']);
+    });
+
+    test('deleteAccount with a wrong nickname fails closed', () async {
+      final key = testKey();
+      await seedV2('mine', key);
+      clipboard.text = 'mine';
+      final s = settingsWithKey(key,
+          lastHash: CryptoVault.fingerprint(key, 'mine'))
+        ..userId = 'u_test'
+        ..userName = '测试';
+      final sync = SyncService(s, api: api);
+      await sync.adoptServerState();
+      api.deleteError = ApiException(400, 'name does not match');
+      final err = await sync.deleteAccount('不对');
+      expect(err, contains('昵称不对'));
+      // Fail closed: nothing local is touched.
+      expect(s.token, 'test-token');
+      expect(s.userName, '测试');
+      expect(sync.encryptionOn, isTrue);
+      expect(sync.currentClip?.text, 'mine');
+      expect(api.deletedAccounts, isEmpty);
+    });
+
+    test('requestToken stores the granted device id', () async {
+      final s = settings();
+      final sync = SyncService(s, api: api);
+      expect(await sync.requestToken('新人'), isNull);
+      expect(s.token, 'new-token');
+      expect(s.deviceId, 'dev_1');
+    });
+
+    test('join via QR on the same account exchanges a per-device token',
+        () async {
+      final key = testKey();
+      await seedV2('paired content', key);
+      clipboard.text = 'synced';
+      final s = settingsWithKey(key,
+          lastHash: CryptoVault.fingerprint(key, 'synced'))
+        ..userId = 'u_test'
+        ..userName = '测试';
+      final sync = SyncService(s, api: api);
+      final payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(key),
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      expect(s.token, 'device-token-2');
+      expect(s.deviceId, 'dev_2');
+      expect(api.issuedDevices, ['test']);
+      // Same account: no reset — the key and the last-synced state
+      // survive, and the new content still pulls.
+      expect(sync.encryptionOn, isTrue);
+      expect(sync.kid, CryptoVault.kidOf(key));
+      expect(clipboard.written, ['paired content']);
+    });
+
+    test('re-scanning the same code reuses this device token', () async {
+      final key = testKey();
+      await seedV2('paired content', key);
+      clipboard.text = 'synced';
+      final s = settingsWithKey(key,
+          lastHash: CryptoVault.fingerprint(key, 'synced'))
+        ..userId = 'u_test'
+        ..userName = '测试'
+        ..token = 'device-token-2'
+        ..deviceId = 'dev_2';
+      final sync = SyncService(s, api: api);
+      final payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(key),
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      // Already has its own working token: keep it, issue nothing.
+      expect(s.token, 'device-token-2');
+      expect(s.deviceId, 'dev_2');
+      expect(api.issuedDevices, isEmpty);
+      expect(clipboard.written, ['paired content']);
+    });
+
+    test('re-scanning after a revoke exchanges a fresh token', () async {
+      final key = testKey();
+      await seedV2('paired content', key);
+      clipboard.text = 'synced';
+      final s = settingsWithKey(key,
+          lastHash: CryptoVault.fingerprint(key, 'synced'))
+        ..userId = 'u_test'
+        ..userName = '测试'
+        ..token = 'device-token-2'
+        ..deviceId = 'dev_2';
+      final sync = SyncService(s, api: api);
+      // The scanned code verifies (1st /me), but this device's own
+      // token was revoked elsewhere, so the 2nd /me (current token)
+      // 401s — the dead token must not be kept.
+      api.failMeOnCall = 2;
+      api.deviceToken = 'device-token-3';
+      final payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(key),
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      expect(api.issuedDevices, ['test']);
+      expect(s.token, 'device-token-3');
+      expect(s.deviceId, 'dev_2');
+      expect(clipboard.written, ['paired content']);
+    });
+
+    test('join via QR falls back to the scanned token on an old server',
+        () async {
+      final key = testKey();
+      await seedV2('paired content', key);
+      clipboard.text = 'synced';
+      final s = settingsWithKey(key,
+          lastHash: CryptoVault.fingerprint(key, 'synced'))
+        ..userId = 'u_test'
+        ..userName = '测试';
+      final sync = SyncService(s, api: api);
+      api.issueDeviceTokenError = ApiException(404, 'not found');
+      final payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(key),
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      expect(s.token, 'test-token');
+      expect(api.issuedDevices, isEmpty);
+      expect(clipboard.written, ['paired content']);
     });
   });
 }

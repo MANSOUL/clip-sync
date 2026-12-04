@@ -377,6 +377,141 @@ class SyncService extends ChangeNotifier {
     }
   }
 
+  /// Phase 3: this account's devices (GET /devices). Returns null on
+  /// failure (statusMessage carries the reason); never throws.
+  Future<List<DeviceInfo>?> loadDevices() async {
+    if (!settings.isConfigured) return null;
+    try {
+      return await _api.getDevices();
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) {
+        statusMessage = '服务器太旧，不支持设备管理，请先升级服务端';
+      } else {
+        statusMessage = friendlyError(e);
+      }
+      notifyListeners();
+      return null;
+    } catch (_) {
+      statusMessage = '网络不通，请检查网络或服务器地址';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  /// Phase 3: revoke another device's token. Returns null on success,
+  /// or a plain-language error. The current device cannot be revoked
+  /// (server 400) — the UI filters it out, this is the backstop.
+  Future<String?> revokeDevice(String deviceId) async {
+    if (!settings.isConfigured) return '请先配置服务器地址和 token';
+    try {
+      await _api.revokeDevice(deviceId);
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 400) return '不能吊销本机，请在那台设备上注销';
+      if (e.statusCode == 404) return '这台设备已经不在列表里了';
+      return '吊销失败：${friendlyError(e)}';
+    } catch (_) {
+      return '网络不通，请检查网络或服务器地址';
+    }
+  }
+
+  /// Phase 3: rotate this device's token. The new token is written to
+  /// the keychain before anything else touches the network, so a crash
+  /// mid-rotation cannot strand the device on the dead token. Other
+  /// devices are unaffected. Returns null on success.
+  Future<String?> rotateToken() async {
+    if (!settings.isConfigured) return '请先配置服务器地址和 token';
+    // Let an in-flight round finish first: it still carries the old
+    // token, and its 401 would otherwise flag this token invalid.
+    var waited = 0;
+    while (_busy && waited < 20) {
+      await Future.delayed(const Duration(milliseconds: 50));
+      waited++;
+    }
+    try {
+      final grant = await _api.rotateToken();
+      if (grant.token.isEmpty) return '轮换失败：服务器没有返回新 token';
+      settings.token = grant.token;
+      // The device record survives a rotation (same device id).
+      settings.deviceId = grant.deviceId;
+      await settings.save();
+      _authInvalid = false;
+      _consecutiveFailures = 0;
+      status = SyncStatus.ok;
+      statusMessage = 'Token 已轮换';
+      notifyListeners();
+      return null;
+    } on ApiException catch (e) {
+      return '轮换失败：${friendlyError(e)}';
+    } catch (_) {
+      return '网络不通，请检查网络或服务器地址';
+    }
+  }
+
+  /// Phase 3: clear the server history + current clip. Returns the
+  /// deleted count, or null on failure (statusMessage carries the
+  /// reason). Local state is only touched on success.
+  ///
+  /// No re-push hazard: the local clipboard text (if any) still
+  /// matches _lastHash after the clear, so the next tick sees no
+  /// change and stays quiet — the cleared content is not pushed back.
+  Future<int?> clearHistory() async {
+    if (!settings.isConfigured) return null;
+    try {
+      final deleted = await _api.clearHistory();
+      currentClip = null;
+      history = [];
+      _serverKnown = true; // the server state is now known-empty
+      status = SyncStatus.ok;
+      statusMessage = '历史已清空（$deleted 条）';
+      notifyListeners();
+      return deleted;
+    } on ApiException catch (e) {
+      statusMessage = '清空失败：${friendlyError(e)}';
+      notifyListeners();
+      return null;
+    } catch (_) {
+      statusMessage = '网络不通，请检查网络或服务器地址';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  /// Phase 3: delete the whole account. [name] must be the registered
+  /// nickname (or the user id when none was set). Returns null on
+  /// success, or a plain-language error; on failure NOTHING local is
+  /// touched (fail closed). On success every trace of this account is
+  /// wiped locally too — token, key, identity, paired devices,
+  /// history, clipboard fingerprint — and the app returns to the
+  /// unconfigured state.
+  Future<String?> deleteAccount(String name) async {
+    if (!settings.isConfigured) return '请先配置服务器地址和 token';
+    try {
+      await _api.deleteAccount(name);
+    } on ApiException catch (e) {
+      if (e.statusCode == 400) return '昵称不对：请输入注册时用的昵称';
+      return '注销失败：${friendlyError(e)}';
+    } catch (_) {
+      return '网络不通，请检查网络或服务器地址';
+    }
+    // Server confirmed the deletion: now wipe local state. The token
+    // and key are dropped from the keychain by resetForTokenChange +
+    // the saves below; identity and paired devices from prefs.
+    await resetForTokenChange();
+    settings.token = '';
+    settings.deviceId = '';
+    settings.userId = '';
+    settings.userName = '';
+    settings.masterKeyBase64 = '';
+    settings.pairedDevices = [];
+    await settings.save();
+    await settings.savePairedDevices();
+    status = SyncStatus.unconfigured;
+    statusMessage = '账号已注销';
+    notifyListeners();
+    return null;
+  }
+
   /// Decrypt a v2 server clip into a plaintext clip. Returns null when
   /// this device cannot read it (no key / rotated key / corrupt):
   /// the caller records the server hash and leaves the clipboard
@@ -854,7 +989,9 @@ class SyncService extends ChangeNotifier {
     settings.lastHash = '';
     await settings.saveLastHash();
     // The key belongs to the old account: drop it too, or the new
-    // account's clips would be encrypted under the wrong key.
+    // account's clips would be encrypted under the wrong key. The
+    // device id belongs to the old token as well.
+    settings.deviceId = '';
     await _dropKey();
     _needsKeyPairing = false;
     currentClip = null;
@@ -991,16 +1128,65 @@ class SyncService extends ChangeNotifier {
     } catch (_) {
       return '连不上二维码里的服务器，请检查网络';
     }
+    // Phase 3: same account (the normal "another device of mine"
+    // flow) — exchange the scanned shared token for this device's own
+    // token, so revoking one device later cannot kill the others.
+    // Old servers (404) keep the scanned token. A different account
+    // keeps the old behaviour: reset first, adopt the scanned token.
+    final isSameUser =
+        me.userId.isNotEmpty && me.userId == settings.userId;
+    var adoptedToken = payload.token;
+    var adoptedDeviceId = '';
+    if (isSameUser) {
+      // This device already has its own token and it still works
+      // (re-scan): keep it — re-issuing would litter the device list
+      // with a duplicate row for the same physical device. The check
+      // goes through the current token, so a revoked token falls
+      // through to the exchange below and rejoins cleanly.
+      var keepCurrent = false;
+      if (settings.deviceId.isNotEmpty && settings.token.isNotEmpty) {
+        try {
+          final currentMe = await _api.me();
+          keepCurrent = currentMe.userId == me.userId;
+        } catch (_) {
+          keepCurrent = false;
+        }
+      }
+      if (keepCurrent) {
+        adoptedToken = settings.token;
+        adoptedDeviceId = settings.deviceId;
+      } else {
+        try {
+          final grant = await checkApi.issueDeviceToken(
+            device: settings.deviceName,
+          );
+          if (grant.token.isNotEmpty) {
+            adoptedToken = grant.token;
+            adoptedDeviceId = grant.deviceId;
+          }
+        } on ApiException catch (e) {
+          if (e.statusCode != 404) {
+            return '加入失败：${friendlyError(e)}';
+          }
+          // Old server: fall through with the scanned token.
+        } catch (_) {
+          return '加入失败：网络不通';
+        }
+      }
+    }
     // Verified: adopt. Reset first (B5) so the previous user's state
-    // never leaks into the new account.
+    // never leaks into the new account — unless it IS the same
+    // account, where the key and the last-synced state stay.
     final oldToken = settings.token;
     final oldUrl = settings.serverUrl;
     settings.serverUrl = SettingsStore.normalizeServerUrl(payload.server);
-    settings.token = payload.token;
+    settings.token = adoptedToken;
+    settings.deviceId = adoptedDeviceId;
     settings.userId = me.userId;
     settings.userName = me.name;
     await settings.save();
-    if (payload.token != oldToken || settings.serverUrl != oldUrl) {
+    if (!isSameUser &&
+        (payload.token != oldToken || settings.serverUrl != oldUrl)) {
       await resetForTokenChange();
     }
     // Phase 2 key adoption: the QR may carry the master key. Adopt it
@@ -1046,6 +1232,10 @@ class SyncService extends ChangeNotifier {
       settings.userName = grant.name;
       await settings.save();
       await resetForTokenChange();
+      // The reset cleared the device id (it belongs to the old token);
+      // this grant's device id is the new one.
+      settings.deviceId = grant.deviceId;
+      await settings.save();
       await adoptServerState();
       await refreshHistory();
       return null;

@@ -57,6 +57,7 @@ class TokenGrant {
     required this.userId,
     required this.token,
     required this.name,
+    this.deviceId = '',
   });
 
   factory TokenGrant.fromJson(Map<String, dynamic> json) {
@@ -64,12 +65,69 @@ class TokenGrant {
       userId: json['user_id'] as String? ?? '',
       token: json['token'] as String? ?? '',
       name: json['name'] as String? ?? '',
+      deviceId: json['device_id'] as String? ?? '',
     );
   }
 
   final String userId;
   final String token;
   final String name;
+
+  /// The device this token belongs to (Phase 3, /request-token).
+  final String deviceId;
+}
+
+/// One device on this account (Phase 3, GET /devices). Never carries
+/// a token — the list endpoint never returns one.
+class DeviceInfo {
+  const DeviceInfo({
+    required this.deviceId,
+    required this.device,
+    required this.createdAt,
+    required this.lastSeen,
+    required this.isCurrent,
+  });
+
+  factory DeviceInfo.fromJson(Map<String, dynamic> json) {
+    return DeviceInfo(
+      deviceId: json['device_id'] as String? ?? '',
+      device: json['device'] as String? ?? '',
+      createdAt: json['created_at'] as String? ?? '',
+      lastSeen: json['last_seen'] as String? ?? '',
+      isCurrent: json['is_current'] as bool? ?? false,
+    );
+  }
+
+  final String deviceId;
+  final String device;
+  final String createdAt;
+  final String lastSeen;
+  final bool isCurrent;
+
+  /// "最近活跃" shown in the UI: last_seen when known, else created_at.
+  String get lastActive => lastSeen.isNotEmpty ? lastSeen : createdAt;
+}
+
+/// A fresh per-device token (Phase 3, POST /token/device or
+/// /token/rotate). Same shape as [TokenGrant] plus the device id.
+class DeviceTokenGrant {
+  const DeviceTokenGrant({
+    required this.token,
+    required this.deviceId,
+    required this.userId,
+  });
+
+  factory DeviceTokenGrant.fromJson(Map<String, dynamic> json) {
+    return DeviceTokenGrant(
+      token: json['token'] as String? ?? '',
+      deviceId: json['device_id'] as String? ?? '',
+      userId: json['user_id'] as String? ?? '',
+    );
+  }
+
+  final String token;
+  final String deviceId;
+  final String userId;
 }
 
 class MeInfo {
@@ -241,6 +299,94 @@ class ClipApi {
       return TokenGrant.fromJson(
           jsonDecode(res.body) as Map<String, dynamic>);
     }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// This account's devices (Phase 3, GET /devices). Throws
+  /// [ApiException] (404 on servers too old to have it).
+  Future<List<DeviceInfo>> getDevices() async {
+    final res = await http
+        .get(Uri.parse('$baseUrl/devices'), headers: _headers)
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) {
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      final devices = body['devices'] as List<dynamic>? ?? [];
+      return devices
+          .map((d) => DeviceInfo.fromJson(d as Map<String, dynamic>))
+          .toList();
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Issue a token for another device of this account (Phase 3).
+  /// QR join uses it so each device gets its own token — revoking one
+  /// device later cannot kill the others.
+  Future<DeviceTokenGrant> issueDeviceToken({required String device}) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/token/device'),
+          headers: _headers,
+          body: jsonEncode({'device': device}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 201) {
+      return DeviceTokenGrant.fromJson(
+          jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Revoke one device's token (Phase 3). 400 when it is the current
+  /// device, 404 when the device is not on this account.
+  Future<void> revokeDevice(String deviceId) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/token/revoke'),
+          headers: _headers,
+          body: jsonEncode({'device_id': deviceId}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) return;
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Rotate this device's token (Phase 3): the old one dies at once.
+  Future<DeviceTokenGrant> rotateToken() async {
+    final res = await http
+        .post(Uri.parse('$baseUrl/token/rotate'), headers: _headers)
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) {
+      return DeviceTokenGrant.fromJson(
+          jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Clear the server history + current clip (Phase 3). Returns the
+  /// number of clips deleted.
+  Future<int> clearHistory() async {
+    final res = await http
+        .delete(Uri.parse('$baseUrl/history'), headers: _headers)
+        .timeout(const Duration(seconds: 10));
+    if (res.statusCode == 200) {
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      return body['deleted'] as int? ?? 0;
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Delete the whole account (Phase 3). [name] must match the
+  /// registered nickname (or the user id when no nickname was set);
+  /// a mismatch is a 400 and nothing is deleted.
+  Future<void> deleteAccount(String name) async {
+    final res = await http
+        .delete(
+          Uri.parse('$baseUrl/account'),
+          headers: _headers,
+          body: jsonEncode({'name': name}),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (res.statusCode == 200) return;
     throw ApiException(res.statusCode, res.body);
   }
 }
