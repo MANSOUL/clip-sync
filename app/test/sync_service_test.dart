@@ -1,5 +1,9 @@
+import 'dart:convert';
+
 import 'package:clip_sync/api.dart';
 import 'package:clip_sync/clipboard_listener.dart';
+import 'package:clip_sync/crypto_vault.dart';
+import 'package:clip_sync/pairing.dart';
 import 'package:clip_sync/settings_store.dart';
 import 'package:clip_sync/sync_service.dart';
 import 'package:flutter/services.dart';
@@ -13,8 +17,12 @@ class FakeClipApi extends ClipApi {
   Clip? serverClip;
   List<Clip> serverHistory = [];
   final List<String> pushedTexts = [];
+  final List<Map<String, dynamic>> pushedV2 = [];
+  int migratedCount = 0;
   ApiException? latestError;
   ApiException? pushError;
+  ApiException? pushV2Error;
+  ApiException? migrateError;
   MeInfo? meInfo;
   ApiException? meError;
 
@@ -38,6 +46,57 @@ class FakeClipApi extends ClipApi {
       ...serverHistory.where((c) => c.hash != clip.hash),
     ];
     return clip;
+  }
+
+  @override
+  Future<Clip> pushV2({
+    required String cipher,
+    required String hash,
+    required String kid,
+    required String device,
+  }) async {
+    if (pushV2Error != null) throw pushV2Error!;
+    pushedV2.add(
+        {'cipher': cipher, 'hash': hash, 'kid': kid, 'device': device});
+    final clip = Clip(
+      id: 'v2-${pushedV2.length}',
+      hash: hash,
+      text: '',
+      device: device,
+      ts: '2026-12-02T00:00:00+00:00',
+      changed: true,
+      cipher: cipher,
+      kid: kid,
+      version: 2,
+    );
+    serverClip = clip;
+    serverHistory = [
+      clip,
+      ...serverHistory.where((c) => c.hash != clip.hash),
+    ];
+    return clip;
+  }
+
+  @override
+  Future<int> migrate(List<Map<String, dynamic>> clips) async {
+    if (migrateError != null) throw migrateError!;
+    migratedCount = clips.length;
+    final v2clips = clips
+        .map((e) => Clip(
+              id: 'mig-${e['hash']}',
+              hash: e['hash'] as String,
+              text: '',
+              device: e['device'] as String,
+              ts: e['ts'] as String,
+              changed: true,
+              cipher: e['cipher'] as String,
+              kid: e['kid'] as String,
+              version: 2,
+            ))
+        .toList();
+    serverHistory = v2clips;
+    serverClip = v2clips.isNotEmpty ? v2clips.first : null;
+    return clips.length;
   }
 
   @override
@@ -172,6 +231,38 @@ void main() {
         changed: true,
       );
 
+  /// The master key SyncService generated/stored (test-only, fresh per
+  /// test via the secure-storage mock). Reads the same key the app
+  /// persists under 'clip_master_key'.
+  Uint8List? storedTestKey() {
+    final b64 = secureValues['clip_master_key'];
+    if (b64 == null || b64.isEmpty) return null;
+    return CryptoVault.keyFromBase64(b64);
+  }
+
+  /// A fixed test-only key (never a real key): bytes 0..31.
+  Uint8List testKey() =>
+      Uint8List.fromList(List<int>.generate(32, (i) => i));
+
+  /// Seed the fake server with a v2 clip encrypted under [key].
+  Future<Clip> seedV2(String text, Uint8List key, {String device = 'other'}) async {
+    final vault = CryptoVault();
+    final cipher = await vault.encrypt(key, text);
+    return api.pushV2(
+      cipher: cipher,
+      hash: CryptoVault.fingerprint(key, text),
+      kid: CryptoVault.kidOf(key),
+      device: device,
+    );
+  }
+
+  /// Settings pre-loaded with a known master key (a device that already
+  /// paired / generated one).
+  SettingsStore settingsWithKey(Uint8List key, {String lastHash = ''}) {
+    return settings(lastHash: lastHash)
+      ..masterKeyBase64 = CryptoVault.keyToBase64(key);
+  }
+
   test('adopt pushes new local content instead of overwriting it (B1)', () async {
     api.serverClip = serverClip('server old');
     clipboard.text = 'fresh local';
@@ -179,10 +270,20 @@ void main() {
         settings(lastHash: SyncService.hashOf('server old')),
         api: api);
     await sync.adoptServerState();
-    expect(api.pushedTexts, ['fresh local']);
+    // Phase 2: the push is encrypted — no plaintext ever reaches the
+    // fake server, and the ciphertext decrypts back to the local text.
+    expect(api.pushedTexts, isEmpty);
+    expect(api.pushedV2, hasLength(1));
+    expect(api.pushedV2.first['kid'], sync.kid);
+    expect(api.pushedV2.first['kid'], isNotEmpty);
+    final key = storedTestKey();
+    expect(key, isNotNull);
+    expect(await CryptoVault().decrypt(
+        key!, api.pushedV2.first['cipher'] as String), 'fresh local');
     expect(clipboard.written, isEmpty);
-    expect(sync.lastHash, SyncService.hashOf('fresh local'));
+    expect(sync.lastHash, api.serverClip?.hash);
     expect(sync.currentClip?.text, 'fresh local');
+    expect(sync.encryptionOn, isTrue);
   });
 
   test('adopt pulls server when local is already synced (B1)', () async {
@@ -220,8 +321,14 @@ void main() {
         settings(lastHash: SyncService.hashOf('synced')),
         api: api);
     await sync.adoptServerState();
-    expect(sync.lastHash, SyncService.hashOf('synced'));
+    // Phase 2: the hash is now the HMAC fingerprint under the
+    // generated key — still the fingerprint of 'synced', uncorrupted
+    // by the failed write.
+    final key = storedTestKey();
+    expect(key, isNotNull);
+    expect(sync.lastHash, CryptoVault.fingerprint(key!, 'synced'));
     expect(api.pushedTexts, isEmpty);
+    expect(api.pushedV2, isEmpty);
   });
 
   test('push refused while server state unknown after adopt failure (B2)',
@@ -233,10 +340,16 @@ void main() {
     expect(sync.serverKnown, isFalse);
     await sync.syncNow();
     expect(api.pushedTexts, isEmpty);
-    // Once adopt succeeds, the same local text pushes.
+    // Once adopt succeeds, the same local text pushes (encrypted).
     api.latestError = null;
     await sync.syncNow();
-    expect(api.pushedTexts, ['local text']);
+    expect(api.pushedTexts, isEmpty);
+    expect(api.pushedV2, hasLength(1));
+    final key = storedTestKey();
+    expect(key, isNotNull);
+    expect(await CryptoVault().decrypt(
+        key!, api.pushedV2.first['cipher'] as String), 'local text');
+    expect(sync.currentClip?.text, 'local text');
   });
 
   test('oversize text is skipped and poll still runs (B4)', () async {
@@ -267,6 +380,10 @@ void main() {
     expect(sync.currentClip, isNull);
     expect(sync.history, isEmpty);
     expect(sync.serverKnown, isFalse);
+    // Phase 2: the old account's key is dropped too.
+    expect(sync.encryptionOn, isFalse);
+    expect(sync.needsKeyPairing, isFalse);
+    expect(storedTestKey(), isNull);
   });
 
   test('history restore writes clipboard, updates state, pushes once (B7)',
@@ -280,9 +397,15 @@ void main() {
     final err = await sync.restoreFromHistory(serverClip('old one'));
     expect(err, isNull);
     expect(clipboard.written, contains('old one'));
-    expect(api.pushedTexts, ['old one']);
+    // Phase 2: the restore push is encrypted.
+    expect(api.pushedTexts, isEmpty);
+    expect(api.pushedV2, hasLength(1));
+    final key = storedTestKey();
+    expect(key, isNotNull);
+    expect(await CryptoVault().decrypt(
+        key!, api.pushedV2.first['cipher'] as String), 'old one');
     expect(sync.currentClip?.text, 'old one');
-    expect(sync.lastHash, SyncService.hashOf('old one'));
+    expect(sync.lastHash, api.serverClip?.hash);
   });
 
   test('history restore reports a clipboard write failure (B7)', () async {
@@ -341,5 +464,253 @@ void main() {
   test('ClipboardListener falls back when no native plugin exists (I10)',
       () async {
     expect(await ClipboardListener().start(() {}), isFalse);
+  });
+
+  group('Phase 2 E2E encryption', () {
+    test('pull decrypts a v2 clip from another device', () async {
+      final key = testKey();
+      await seedV2('from server 2', key);
+      // Local text is already synced (its fingerprint matches), so
+      // adopt falls through to the server pull instead of pushing.
+      clipboard.text = 'synced';
+      final sync = SyncService(
+          settingsWithKey(key,
+              lastHash: CryptoVault.fingerprint(key, 'synced')),
+          api: api);
+      await sync.adoptServerState();
+      expect(clipboard.written, ['from server 2']);
+      expect(sync.currentClip?.text, 'from server 2');
+      expect(sync.lastHash, api.serverClip?.hash);
+    });
+
+    test('unknown kid prompts re-pair and leaves the clipboard alone',
+        () async {
+      final otherKey = testKey();
+      await seedV2('from another key', otherKey);
+      final myKey =
+          Uint8List.fromList(List<int>.generate(32, (i) => 255 - i));
+      clipboard.text = null;
+      final sync = SyncService(settingsWithKey(myKey), api: api);
+      await sync.adoptServerState();
+      expect(clipboard.written, isEmpty);
+      expect(sync.currentClip, isNull);
+      expect(sync.statusMessage, contains('重新扫码配对'));
+      // Server state is still recorded so we don't loop.
+      expect(sync.lastHash, api.serverClip?.hash);
+    });
+
+    test('corrupt v2 cipher fails closed with a readable error', () async {
+      final key = testKey();
+      final clip = await seedV2('secret text', key);
+      // Corrupt one byte of the ciphertext (keep valid base64).
+      final raw = base64.decode(clip.cipher);
+      raw[30] ^= 0x01;
+      api.serverClip = Clip(
+        id: clip.id,
+        hash: clip.hash,
+        text: '',
+        device: clip.device,
+        ts: clip.ts,
+        changed: true,
+        cipher: base64.encode(raw),
+        kid: clip.kid,
+        version: 2,
+      );
+      clipboard.text = null;
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(clipboard.written, isEmpty);
+      expect(sync.currentClip, isNull);
+      expect(sync.statusMessage, contains('篡改'));
+    });
+
+    test('no key + v2 on server means pair via QR, never generate',
+        () async {
+      final key = testKey();
+      await seedV2('already encrypted', key);
+      api.pushedV2.clear(); // the seed itself is not a sync push
+      clipboard.text = 'my local text';
+      final sync = SyncService(settings(), api: api);
+      await sync.adoptServerState();
+      expect(sync.needsKeyPairing, isTrue);
+      expect(sync.encryptionOn, isFalse);
+      expect(storedTestKey(), isNull);
+      expect(sync.statusMessage, contains('扫码'));
+      expect(api.pushedTexts, isEmpty);
+      expect(api.pushedV2, isEmpty);
+      expect(clipboard.written, isEmpty);
+    });
+
+    test('migration encrypts v1 history client-side', () async {
+      api.serverHistory = [serverClip('newest'), serverClip('older')];
+      api.serverClip = serverClip('newest');
+      clipboard.text = 'newest';
+      final sync = SyncService(
+          settings(lastHash: SyncService.hashOf('newest')), api: api);
+      await sync.adoptServerState();
+      expect(api.migratedCount, 2);
+      expect(sync.encryptionOn, isTrue);
+      final key = storedTestKey();
+      expect(key, isNotNull);
+      // Every migrated envelope decrypts back to the original text,
+      // and the server never saw plaintext (pushedTexts stays empty).
+      expect(api.pushedTexts, isEmpty);
+      final vault = CryptoVault();
+      final texts = <String>[];
+      for (final c in api.serverHistory) {
+        expect(c.version, 2);
+        texts.add(await vault.decrypt(key!, c.cipher));
+      }
+      expect(texts, ['newest', 'older']);
+      expect(sync.currentClip?.text, 'newest');
+      expect(sync.lastHash, api.serverClip?.hash);
+    });
+
+    test('migration 409 drops the local key and asks for pairing',
+        () async {
+      api.serverHistory = [serverClip('theirs')];
+      api.serverClip = serverClip('theirs');
+      api.migrateError = ApiException(409, 'already migrated');
+      clipboard.text = null;
+      final sync = SyncService(settings(), api: api);
+      await sync.adoptServerState();
+      expect(sync.encryptionOn, isFalse);
+      expect(sync.needsKeyPairing, isTrue);
+      expect(storedTestKey(), isNull);
+      expect(sync.statusMessage, contains('另一台设备'));
+    });
+
+    test('join via QR adopts the key and pulls v2 clips', () async {
+      final key = testKey();
+      await seedV2('paired content', key);
+      // Local text is already synced, so adopt pulls the server clip.
+      clipboard.text = 'synced';
+      final sync = SyncService(
+          settings(lastHash: CryptoVault.fingerprint(key, 'synced')),
+          api: api);
+      final payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(key),
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      expect(sync.encryptionOn, isTrue);
+      expect(sync.kid, CryptoVault.kidOf(key));
+      expect(clipboard.written, ['paired content']);
+      expect(sync.currentClip?.text, 'paired content');
+    });
+
+    test('join via QR without a key on an encrypted account needs pairing',
+        () async {
+      final key = testKey();
+      await seedV2('encrypted', key);
+      clipboard.text = null;
+      final sync = SyncService(settings(), api: api);
+      const payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      expect(sync.needsKeyPairing, isTrue);
+      expect(sync.encryptionOn, isFalse);
+      expect(storedTestKey(), isNull);
+      expect(clipboard.written, isEmpty);
+    });
+
+    test('rotating the key changes the kid and the status message',
+        () async {
+      final oldKey = testKey();
+      await seedV2('before rotation', oldKey);
+      // Local text is already synced, so adopt pulls the server clip.
+      clipboard.text = 'synced';
+      final sync = SyncService(
+          settingsWithKey(oldKey,
+              lastHash: CryptoVault.fingerprint(oldKey, 'synced')),
+          api: api);
+      await sync.adoptServerState();
+      expect(clipboard.written, ['before rotation']);
+      final oldKid = sync.kid;
+      final err = await sync.rotateKey();
+      expect(err, isNull);
+      expect(sync.encryptionOn, isTrue);
+      expect(sync.kid, isNot(oldKid));
+      expect(sync.kid, isNotEmpty);
+      expect(sync.statusMessage, contains('加密密钥已重置'));
+    });
+
+    test('a pairing code in the clipboard is never pushed to the server',
+        () async {
+      final code = PairingPayload(
+        server: 'http://test',
+        token: 'someone-elses-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(testKey()),
+      ).encode();
+      clipboard.text = code;
+      final sync = SyncService(settings(), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedTexts, isEmpty);
+      expect(api.pushedV2, isEmpty);
+      await sync.syncNow();
+      expect(api.pushedTexts, isEmpty);
+      expect(api.pushedV2, isEmpty);
+    });
+
+    test('history restore does not push a pairing code', () async {
+      final key = testKey();
+      final code = PairingPayload(
+        server: 'http://test',
+        token: 't',
+        name: 'x',
+        key: CryptoVault.keyToBase64(key),
+      ).encode();
+      clipboard.text = 'current';
+      api.serverClip = serverClip('current');
+      final sync = SyncService(
+          settingsWithKey(key,
+              lastHash: CryptoVault.fingerprint(key, 'current')),
+          api: api);
+      await sync.adoptServerState();
+      expect(api.pushedV2, isEmpty);
+      final err = await sync.restoreFromHistory(serverClip(code));
+      expect(err, contains('不会同步'));
+      expect(clipboard.written, contains(code));
+      expect(api.pushedTexts, isEmpty);
+      expect(api.pushedV2, isEmpty);
+    });
+
+    test('refreshHistory decrypts v2 items and skips unreadable ones',
+        () async {
+      final key = testKey();
+      final otherKey =
+          Uint8List.fromList(List<int>.generate(32, (i) => 255 - i));
+      final good = await seedV2('good one', key);
+      final vault = CryptoVault();
+      final badCipher = await vault.encrypt(otherKey, 'not mine');
+      api.serverHistory = [
+        good,
+        Clip(
+          id: 'bad',
+          hash: CryptoVault.fingerprint(otherKey, 'not mine'),
+          text: '',
+          device: 'other',
+          ts: '2026-12-02T00:00:00+00:00',
+          changed: true,
+          cipher: badCipher,
+          kid: CryptoVault.kidOf(otherKey),
+          version: 2,
+        ),
+      ];
+      clipboard.text = null;
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      await sync.refreshHistory();
+      expect(sync.history.map((c) => c.text), ['good one']);
+      expect(sync.statusMessage, contains('无法解密'));
+    });
   });
 }

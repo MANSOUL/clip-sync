@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""clip-sync 服务器：四端剪切板同步（文字，v1）。
+"""clip-sync 服务器：四端剪切板同步（文字，v1 明文 + v2 端到端加密）。
 
 只用标准库，零依赖。跑在 8.148.235.80:8899（Docker，见 Dockerfile）。
 
@@ -7,15 +7,33 @@
 - POST /clip {"text": "...", "device": "mac"}
   -> {"id", "hash", "text", "device", "ts", "changed": true}
   与当前同一 hash 时不重复记，返回当前那条（changed: false）。
+  v1 明文写入：该用户已迁移到 v2 时返回 409 {"error": "migrated to v2"}。
+- POST /clip {"v": 2, "cipher": "base64(nonce‖密文‖tag)",
+              "hash": "<HMAC-SHA256(主密钥, 明文) hex>", "kid": "...",
+              "device": "mac"}
+  -> {"id", "hash", "cipher", "kid", "v": 2, "device", "ts", "changed": true}
+  v2 密文写入：服务端只校验信封格式（base64 / 64 位 hex 指纹 /
+  kid），不解密、不记内容。密文上限 300000 字符（200KB 明文约
+  273KB base64），超了返回 413。
+- POST /migrate {"clips": [{cipher, hash, kid, device, ts}, ...]}
+  -> {"migrated": n, "crypto_version": 2, "kid": "..."}
+  客户端迁移：用一批 v2 密文整体替换历史并标记该用户为 v2；已用
+  另一把密钥迁移过返回 409。
 - GET /clip[?since=<hash>]
   -> 最新一条；since 命中时返回 {"changed": false}，客户端轮询省流量。
-  还没有任何内容时返回 204。
+  还没有任何内容时返回 204。v2 条目没有 text 字段，只有 cipher。
 - GET /history?limit=20 -> 最近的若干条，新在前（恢复旧剪切内容用）。
 - GET /health -> {"ok": true}（不鉴权，不泄露内容，只报存活）。
 - GET /me -> {"user_id", "name"}（鉴权；客户端用它校验手动粘贴的
   token 属于谁，token 无效时 401）。
 - POST /request-token {"name": "昵称（可选）", "device": "mac"}
   -> {"user_id", "token", "name"}（不鉴权，自动发 token；限速防滥用）。
+
+v2（端到端加密）：客户端本地加密后上传，服务端只存密文，是哑中继。
+每用户一把 256 位主密钥（XChaCha20-Poly1305，24 字节随机 nonce），
+密钥只走扫码分发、只存设备本地安全存储，永不上传。去重指纹是客户
+端算好的 HMAC-SHA256(主密钥, 明文)，服务端只把它当不透明的去重键。
+服务端代码零密码学、日志零内容。
 
 多用户：token 认人。每个 token 对应一个用户，每人有自己独立的
 current.json + history.jsonl，互相看不见。环境变量里的 CLIP_TOKEN
@@ -56,7 +74,13 @@ PORT = int(os.environ.get("PORT", "8899"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 MAX_TEXT = int(os.environ.get("CLIP_MAX_TEXT", "200000"))
 MAX_HISTORY = 100
+# v2 ciphertext cap: 200KB plaintext -> ~273KB base64 (nonce 24B + tag
+# 16B + ~37% base64 expansion). 300KB leaves headroom for the envelope.
+MAX_CIPHER = 300000
 MAX_BODY = 1_000_000  # 请求体上限 1MB，防滥用
+# /migrate may carry a whole history at once (100 items x ~270KB):
+# only that endpoint gets the bigger cap, and only for authed users.
+MAX_MIGRATE_BODY = 40_000_000
 MAX_USERS = 200  # 用户总数上限，满了 /request-token 返回 429
 MAX_NAME = 30  # 昵称最长字符数
 RATE_LIMIT = 5  # 每个 IP 每小时最多申请几个 token
@@ -71,8 +95,39 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+class MigratedError(Exception):
+    """v1 明文写入被拒：该用户存储已迁移到 v2 密文。"""
+
+
+class MigrateConflict(Exception):
+    """该用户已用另一把密钥迁移过，换密钥迁移会被拒。"""
+
+
+def _is_hex64(s) -> bool:
+    return (isinstance(s, str) and len(s) == 64
+            and all(c in "0123456789abcdef" for c in s.lower()))
+
+
+def _is_b64(s) -> bool:
+    if not isinstance(s, str) or not s:
+        return False
+    try:
+        import base64
+        base64.b64decode(s, validate=True)
+        return True
+    except Exception:
+        return False
+
+
 class Store:
-    """最新一条 + 历史，内存 + 落盘，锁保护。"""
+    """最新一条 + 历史，内存 + 落盘，锁保护。
+
+    v2（端到端加密）：密文条目只有 cipher/hash/kid，没有 text 字段。
+    服务端不理解内容，只按 hash 去重——v1 明文 hash 是 sha256(明文)，
+    v2 指纹是客户端算好的 HMAC-SHA256(主密钥, 明文)，服务端只当它
+    是个不透明的去重键。crypto_version 由 /migrate 写进 meta.json：
+    一旦标记为 2，该用户的 v1 明文写入就被拒（409）。
+    """
 
     def __init__(self, data_dir: Path):
         self.dir = data_dir
@@ -80,6 +135,8 @@ class Store:
         self.lock = threading.Lock()
         self.current = None  # dict | None
         self.history = []  # 新在前
+        self.crypto_version = 1  # 1 = 明文时代，2 = 已迁移到密文
+        self.kid = None  # v2 密钥指纹（kid），迁移时写入
         self._load()
 
     def _load(self):
@@ -107,6 +164,21 @@ class Store:
                 self.history = deduped[:MAX_HISTORY]
             except (OSError, ValueError):
                 self.history = []
+        meta = self.dir / "meta.json"
+        if meta.exists():
+            try:
+                m = json.loads(meta.read_text(encoding="utf-8"))
+                if m.get("crypto_version") == 2:
+                    self.crypto_version = 2
+                    self.kid = m.get("kid")
+            except (OSError, ValueError):
+                pass
+
+    def _save_meta(self):
+        meta = self.dir / "meta.json"
+        meta.write_text(json.dumps(
+            {"crypto_version": self.crypto_version, "kid": self.kid},
+            ensure_ascii=False), encoding="utf-8")
 
     def _save(self):
         cur = self.dir / "current.json"
@@ -124,9 +196,12 @@ class Store:
 
         同一文本在历史里只留一条：重新推上来（比如点了历史里的旧
         记录复制）就挪到最前面，不再留一份旧的。
+        已迁移到 v2 的用户不再接受明文写入（MigratedError -> 409）。
         """
         h = _hash(text)
         with self.lock:
+            if self.crypto_version == 2:
+                raise MigratedError()
             if self.current and self.current["hash"] == h:
                 return dict(self.current, changed=False)
             clip = {"id": uuid.uuid4().hex[:12], "hash": h, "text": text,
@@ -136,6 +211,56 @@ class Store:
                                      if c["hash"] != h][:MAX_HISTORY - 1]
             self._save()
             return dict(clip)
+
+    def push_v2(self, cipher: str, fingerprint: str, kid: str,
+                device: str) -> dict:
+        """存一条 v2 密文；去重逻辑与 v1 完全相同，只是 hash 是客户端
+        算好的 HMAC 指纹、内容是密文。v2 写入在迁移前后都接受（过渡
+        窗口内 v1/v2 混存可读）。"""
+        with self.lock:
+            if self.current and self.current.get("hash") == fingerprint:
+                return dict(self.current, changed=False)
+            clip = {"id": uuid.uuid4().hex[:12], "hash": fingerprint,
+                    "cipher": cipher, "kid": kid, "v": 2,
+                    "device": device, "ts": _now(), "changed": True}
+            self.current = clip
+            self.history = [clip] + [
+                c for c in self.history
+                if c.get("hash") != fingerprint][:MAX_HISTORY - 1]
+            self._save()
+            return dict(clip)
+
+    def migrate(self, clips, kid: str) -> int:
+        """客户端迁移：用一批 v2 密文整体替换历史，并标记该用户为 v2。
+
+        clips 是新在前的密文条目（每条含 cipher/hash/kid/device/ts，
+        调用方已校验）。原子性：先全量校验，再一次性替换；中途失败
+        不动现有数据。已用另一把密钥迁移过时抛 MigrateConflict。
+        返回写入的条数。
+        """
+        with self.lock:
+            if self.crypto_version == 2 and self.kid != kid:
+                raise MigrateConflict()
+            seen = set()
+            fresh = []
+            for c in clips:
+                h = c["hash"]
+                if h in seen:
+                    continue
+                seen.add(h)
+                fresh.append({
+                    "id": uuid.uuid4().hex[:12], "hash": h,
+                    "cipher": c["cipher"], "kid": kid, "v": 2,
+                    "device": c.get("device") or "unknown",
+                    "ts": c.get("ts") or _now(), "changed": True,
+                })
+            self.history = fresh[:MAX_HISTORY]
+            self.current = dict(self.history[0]) if self.history else None
+            self.crypto_version = 2
+            self.kid = kid
+            self._save()
+            self._save_meta()
+            return len(self.history)
 
     def latest(self):
         with self.lock:
@@ -320,12 +445,12 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return MANAGER.user_for_token(got[7:].strip())
 
-    def _read_json(self):
+    def _read_json(self, limit=MAX_BODY):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return None
-        if n <= 0 or n > MAX_BODY:
+        if n <= 0 or n > limit:
             return None
         try:
             return json.loads(self.rfile.read(n).decode("utf-8"))
@@ -364,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/request-token":
             return self._request_token()
+        if parsed.path == "/migrate":
+            return self._migrate()
         if parsed.path != "/clip":
             return self._send(404, {"error": "not found"})
         user = self._authed_user()
@@ -372,6 +499,9 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._read_json()
         if not isinstance(payload, dict):
             return self._send(400, {"error": "bad json"})
+        store = MANAGER.store_for(user["user_id"])
+        if "cipher" in payload:
+            return self._push_v2(store, payload)
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():
             return self._send(400, {"error": "text required"})
@@ -379,8 +509,80 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(413, {"error": "text too long"})
         device = payload.get("device")
         device = device if isinstance(device, str) and device else "unknown"
+        try:
+            return self._send(200, store.push(text, device[:32]))
+        except MigratedError:
+            # 该用户已迁移到 v2：明文写入被拒，客户端应提示重新扫码配对。
+            return self._send(409, {"error": "migrated to v2"})
+
+    def _push_v2(self, store, payload):
+        """v2 密文写入：服务端只校验信封格式，不解密、不记内容。"""
+        if payload.get("v") not in (None, 2):
+            return self._send(400, {"error": "bad version"})
+        cipher = payload.get("cipher")
+        if not _is_b64(cipher):
+            return self._send(400, {"error": "bad cipher"})
+        if len(cipher) > MAX_CIPHER:
+            return self._send(413, {"error": "cipher too long"})
+        fingerprint = payload.get("hash")
+        if not _is_hex64(fingerprint):
+            return self._send(400, {"error": "bad hash"})
+        kid = payload.get("kid")
+        if not isinstance(kid, str) or not kid or len(kid) > 64:
+            return self._send(400, {"error": "bad kid"})
+        device = payload.get("device")
+        device = device if isinstance(device, str) and device else "unknown"
+        return self._send(200, store.push_v2(
+            cipher, fingerprint.lower(), kid, device[:32]))
+
+    def _migrate(self):
+        """客户端迁移：用一批 v2 密文整体替换该用户的历史，并标记 v2。
+
+        请求体 {"clips": [{cipher, hash, kid, device, ts}, ...]}，
+        新在前。全部校验通过才替换；已用另一把密钥迁移过返回 409，
+        客户端应丢弃本地密钥并提示重新扫码配对。
+        """
+        user = self._authed_user()
+        if user is None:
+            return self._send(401, {"error": "unauthorized"})
+        payload = self._read_json(limit=MAX_MIGRATE_BODY)
+        if not isinstance(payload, dict):
+            return self._send(400, {"error": "bad json"})
+        clips = payload.get("clips")
+        if not isinstance(clips, list) or not clips:
+            return self._send(400, {"error": "clips required"})
+        if len(clips) > MAX_HISTORY:
+            return self._send(400, {"error": "too many clips"})
+        kid = None
+        for c in clips:
+            if not isinstance(c, dict):
+                return self._send(400, {"error": "bad clip"})
+            if not _is_b64(c.get("cipher")):
+                return self._send(400, {"error": "bad cipher"})
+            if len(c["cipher"]) > MAX_CIPHER:
+                return self._send(413, {"error": "cipher too long"})
+            if not _is_hex64(c.get("hash")):
+                return self._send(400, {"error": "bad hash"})
+            k = c.get("kid")
+            if not isinstance(k, str) or not k or len(k) > 64:
+                return self._send(400, {"error": "bad kid"})
+            if kid is None:
+                kid = k
+            elif k != kid:
+                return self._send(400, {"error": "mixed kid"})
+            d = c.get("device")
+            if d is not None and not isinstance(d, str):
+                return self._send(400, {"error": "bad device"})
+            t = c.get("ts")
+            if t is not None and not isinstance(t, str):
+                return self._send(400, {"error": "bad ts"})
         store = MANAGER.store_for(user["user_id"])
-        return self._send(200, store.push(text, device[:32]))
+        try:
+            n = store.migrate(clips, kid)
+        except MigrateConflict:
+            return self._send(409, {"error": "already migrated"})
+        return self._send(200, {"migrated": n, "crypto_version": 2,
+                                "kid": kid})
 
     def _request_token(self):
         """自动发 token：不鉴权，但限速（每 IP 每小时 5 个）+ 总数上限。"""

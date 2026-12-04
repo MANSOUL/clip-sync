@@ -23,6 +23,32 @@ void main() {
     expect(clip.changed, isTrue);
   });
 
+  test('Clip.fromJson parses a v2 ciphertext clip (no plaintext)', () {
+    final clip = Clip.fromJson({
+      'id': 'v2abc',
+      'hash': 'aabbcc',
+      'text': '',
+      'device': 'mac',
+      'ts': '2026-12-04T00:00:00+00:00',
+      'changed': true,
+      'cipher': 'QUJDREVGR0g=',
+      'kid': '00112233',
+      'v': 2,
+    });
+    expect(clip.version, 2);
+    expect(clip.text, isEmpty);
+    expect(clip.cipher, 'QUJDREVGR0g=');
+    expect(clip.kid, '00112233');
+    expect(clip.changed, isTrue);
+  });
+
+  test('Clip.fromJson defaults to v1 when the version is missing', () {
+    final clip = Clip.fromJson({'text': 'hello', 'changed': true});
+    expect(clip.version, 1);
+    expect(clip.cipher, isEmpty);
+    expect(clip.kid, isEmpty);
+  });
+
   test('TokenGrant.fromJson parses an issued token', () {
     final grant = TokenGrant.fromJson({
       'user_id': 'u_abc12345',

@@ -3,6 +3,11 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 /// One clip on the server (see ../server.py for the protocol).
+///
+/// v1 clips carry `text` (plaintext). v2 clips (Phase 2 E2E) carry
+/// `cipher` (base64 envelope) + `kid` instead, and `text` is '' —
+/// the client decrypts locally. `hash` is the dedup fingerprint in
+/// both versions (v1: sha256 of the text, v2: HMAC of the plaintext).
 class Clip {
   const Clip({
     required this.id,
@@ -11,6 +16,9 @@ class Clip {
     required this.device,
     required this.ts,
     required this.changed,
+    this.cipher = '',
+    this.kid = '',
+    this.version = 1,
   });
 
   factory Clip.fromJson(Map<String, dynamic> json) {
@@ -21,6 +29,9 @@ class Clip {
       device: json['device'] as String? ?? '',
       ts: json['ts'] as String? ?? '',
       changed: json['changed'] as bool? ?? false,
+      cipher: json['cipher'] as String? ?? '',
+      kid: json['kid'] as String? ?? '',
+      version: json['v'] as int? ?? 1,
     );
   }
 
@@ -30,6 +41,15 @@ class Clip {
   final String device;
   final String ts;
   final bool changed;
+
+  /// v2 only: base64(nonce ‖ ciphertext ‖ tag) envelope.
+  final String cipher;
+
+  /// v2 only: key id the envelope was sealed with.
+  final String kid;
+
+  /// 1 = plaintext era, 2 = end-to-end encrypted.
+  final int version;
 }
 
 class TokenGrant {
@@ -98,6 +118,54 @@ class ClipApi {
         .timeout(const Duration(seconds: 5));
     if (res.statusCode == 200) {
       return Clip.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// v2 push: the server stores the ciphertext envelope as-is and
+  /// never sees plaintext. Throws [ApiException] (409 when this
+  /// user's storage has migrated and a v1 write is attempted — that
+  /// path goes through [push], not here).
+  Future<Clip> pushV2({
+    required String cipher,
+    required String hash,
+    required String kid,
+    required String device,
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/clip'),
+          headers: _headers,
+          body: jsonEncode({
+            'v': 2,
+            'cipher': cipher,
+            'hash': hash,
+            'kid': kid,
+            'device': device,
+          }),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) {
+      return Clip.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Client-side migration (Phase 2): replace this user's whole
+  /// history with v2 envelopes (newest first) and mark the account
+  /// migrated. Returns the number of clips the server stored.
+  /// 409 means the account was already migrated with a different key.
+  Future<int> migrate(List<Map<String, dynamic>> clips) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/migrate'),
+          headers: _headers,
+          body: jsonEncode({'clips': clips}),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (res.statusCode == 200) {
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      return body['migrated'] as int? ?? 0;
     }
     throw ApiException(res.statusCode, res.body);
   }

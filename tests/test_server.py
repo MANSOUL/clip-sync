@@ -262,5 +262,183 @@ class TestClipSync(unittest.TestCase):
             mgr2.store_for("owner").latest()["text"], "主人旧数据")
 
 
+class TestClipSyncV2(unittest.TestCase):
+    """v2 端到端加密：密文写入、/migrate、迁移后 v1 写入被拒。
+
+    独立服务器 + 独立数据目录，避免迁移标记污染 v1 测试。
+    密文是测试用的假信封（服务端只校验格式，从不解密）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="clip-sync-test-v2-")
+        srv.MANAGER = srv.StoreManager(Path(tmp), owner_token="test-token")
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever,
+                         daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def req(self, method, path, body=None, token="test-token"):
+        return _req(self.port, method, path, body, token)
+
+    @staticmethod
+    def _envelope(tag, kid="kid-test-001"):
+        """假 v2 信封：24 字节 nonce + 密文 + 16 字节 tag，全 base64。
+        hash 用 tag 的 sha256，保证每个 tag 的指纹都不同。"""
+        import base64
+        import hashlib
+        raw = b"\x00" * 24 + ("cipher-" + tag).encode() + b"\x00" * 16
+        return {
+            "v": 2,
+            "cipher": base64.b64encode(raw).decode(),
+            "hash": hashlib.sha256(tag.encode()).hexdigest(),
+            "kid": kid,
+            "device": "mac",
+        }
+
+    def test_v2_push_stores_ciphertext_only(self):
+        code, clip = self.req("POST", "/clip", self._envelope("a"))
+        self.assertEqual(code, 200, clip)
+        self.assertEqual(clip["v"], 2)
+        self.assertIn("cipher", clip)
+        self.assertNotIn("text", clip)
+        self.assertEqual(clip["kid"], "kid-test-001")
+        self.assertTrue(clip["changed"])
+        code, got = self.req("GET", "/clip")
+        self.assertEqual(got["cipher"], clip["cipher"])
+        self.assertNotIn("text", got)
+        # since 用 HMAC 指纹比对，命中返回 unchanged。
+        code, body = self.req("GET", f"/clip?since={clip['hash']}")
+        self.assertEqual((code, body), (200, {"changed": False}))
+
+    def test_v2_push_dedupes_by_fingerprint(self):
+        _, c1 = self.req("POST", "/clip", self._envelope("dup"))
+        _, c2 = self.req("POST", "/clip", self._envelope("dup"))
+        self.assertEqual(c1["id"], c2["id"])
+        self.assertFalse(c2["changed"])
+
+    def test_v2_push_rejects_bad_envelope(self):
+        bad = self._envelope("x")
+        bad["cipher"] = "!!!not-base64!!!"
+        self.assertEqual(self.req("POST", "/clip", bad)[0], 400)
+        bad = self._envelope("x")
+        bad["hash"] = "xyz"
+        self.assertEqual(self.req("POST", "/clip", bad)[0], 400)
+        bad = self._envelope("x")
+        del bad["kid"]
+        self.assertEqual(self.req("POST", "/clip", bad)[0], 400)
+        bad = self._envelope("x")
+        bad["v"] = 3
+        self.assertEqual(self.req("POST", "/clip", bad)[0], 400)
+        bad = self._envelope("x")
+        bad["cipher"] = "QQEB" * 100000  # 合法 base64，超 300KB 密文上限
+        self.assertEqual(self.req("POST", "/clip", bad)[0], 413)
+        self.assertEqual(
+            self.req("POST", "/clip", self._envelope("x"),
+                     token=None)[0], 401)
+
+    def test_v1_and_v2_mix_before_migration(self):
+        # 过渡窗口：v1/v2 混存都可读写。
+        self.req("POST", "/clip", {"text": "窗口期明文", "device": "a"})
+        code, _ = self.req("POST", "/clip", self._envelope("mix"))
+        self.assertEqual(code, 200)
+        code, _ = self.req("POST", "/clip",
+                           {"text": "窗口期明文2", "device": "a"})
+        self.assertEqual(code, 200)
+
+    def test_migrate_replaces_history_and_blocks_v1(self):
+        # 先用独立用户测，避免污染类里其他测试的 owner 数据。
+        _, grant = self.req("POST", "/request-token",
+                            {"name": "迁移用户"}, token=None)
+        tok = grant["token"]
+        self.req("POST", "/clip", {"text": "旧明文一"}, token=tok)
+        self.req("POST", "/clip", {"text": "旧明文二"}, token=tok)
+        env_new = self._envelope("new")
+        env_old = self._envelope("old")
+        env_new["ts"] = "2026-12-04T10:00:00+00:00"
+        env_old["ts"] = "2026-12-04T09:00:00+00:00"
+        code, body = self.req("POST", "/migrate",
+                              {"clips": [env_new, env_old]}, token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["migrated"], 2)
+        self.assertEqual(body["crypto_version"], 2)
+        _, hist = self.req("GET", "/history?limit=100", token=tok)
+        self.assertEqual(len(hist["clips"]), 2)
+        for c in hist["clips"]:
+            self.assertNotIn("text", c)
+            self.assertEqual(c["v"], 2)
+        self.assertEqual(hist["clips"][0]["hash"], env_new["hash"])
+        # current 也是最新的那条密文。
+        _, cur = self.req("GET", "/clip", token=tok)
+        self.assertEqual(cur["hash"], env_new["hash"])
+        # 迁移后 v1 明文写入被拒，v2 写入仍可。
+        code, body = self.req("POST", "/clip",
+                              {"text": "还想写明文"}, token=tok)
+        self.assertEqual(code, 409)
+        code, _ = self.req("POST", "/clip", self._envelope("after"),
+                           token=tok)
+        self.assertEqual(code, 200)
+        # meta 落盘：重启后标记还在。
+        store = srv.MANAGER.store_for(grant["user_id"])
+        self.assertEqual(store.crypto_version, 2)
+        self.assertEqual(store.kid, "kid-test-001")
+        mgr2 = srv.StoreManager(
+            srv.MANAGER.dir, owner_token="test-token")
+        self.assertEqual(
+            mgr2.store_for(grant["user_id"]).crypto_version, 2)
+
+    def test_migrate_rejects_wrong_kid_and_bad_items(self):
+        _, grant = self.req("POST", "/request-token",
+                            {"name": "迁移冲突"}, token=None)
+        tok = grant["token"]
+        env = self._envelope("one")
+        self.assertEqual(
+            self.req("POST", "/migrate", {"clips": [env]},
+                     token=tok)[0], 200)
+        # 同一把密钥重迁是幂等的（重试不报错）。
+        self.assertEqual(
+            self.req("POST", "/migrate", {"clips": [env]},
+                     token=tok)[0], 200)
+        # 另一把密钥迁移被拒。
+        other = self._envelope("two", kid="kid-other-002")
+        code, body = self.req("POST", "/migrate", {"clips": [other]},
+                              token=tok)
+        self.assertEqual(code, 409)
+        # 坏条目：400，且历史原样不动。
+        _, before = self.req("GET", "/history?limit=100", token=tok)
+        bad = self._envelope("bad")
+        bad["cipher"] = "!!!not-base64!!!"
+        self.assertEqual(
+            self.req("POST", "/migrate", {"clips": [bad]},
+                     token=tok)[0], 400)
+        mixed = [self._envelope("m1"), self._envelope("m2", kid="kid-x")]
+        self.assertEqual(
+            self.req("POST", "/migrate", {"clips": mixed},
+                     token=tok)[0], 400)
+        self.assertEqual(
+            self.req("POST", "/migrate", {"clips": []}, token=tok)[0],
+            400)
+        self.assertEqual(
+            self.req("POST", "/migrate", {"clips": [env]},
+                     token=None)[0], 401)
+        _, after = self.req("GET", "/history?limit=100", token=tok)
+        self.assertEqual(before, after)
+
+    def test_v2_isolated_between_users(self):
+        _, grant = self.req("POST", "/request-token",
+                            {"name": "隔离密文"}, token=None)
+        tok = grant["token"]
+        env = self._envelope("secret")
+        self.req("POST", "/clip", env, token=tok)
+        _, body = self.req("GET", "/history?limit=100")
+        hashes = [c.get("hash") for c in body["clips"]]
+        self.assertNotIn(env["hash"], hashes)
+
+
 if __name__ == "__main__":
     unittest.main()

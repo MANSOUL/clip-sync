@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../pairing.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
 import 'qr_scan_screen.dart';
@@ -22,10 +23,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _tokenCtrl;
   late final TextEditingController _deviceCtrl;
   late final TextEditingController _nameCtrl;
+  late final TextEditingController _pasteCtrl;
   bool _testing = false;
   String? _testResult;
   bool _applying = false;
   String? _applyResult;
+  bool _joining = false;
+  bool _rotating = false;
 
   @override
   void initState() {
@@ -34,6 +38,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _tokenCtrl = TextEditingController(text: widget.settings.token);
     _deviceCtrl = TextEditingController(text: widget.settings.deviceName);
     _nameCtrl = TextEditingController(text: widget.settings.userName);
+    _pasteCtrl = TextEditingController();
   }
 
   @override
@@ -42,6 +47,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _tokenCtrl.dispose();
     _deviceCtrl.dispose();
     _nameCtrl.dispose();
+    _pasteCtrl.dispose();
     super.dispose();
   }
 
@@ -112,9 +118,96 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _showQr() async {
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => QrShowScreen(settings: widget.settings),
+        builder: (_) =>
+            QrShowScreen(settings: widget.settings, sync: widget.sync),
       ),
     );
+  }
+
+  /// Join from a pasted pairing code (no-camera path, e.g. Windows).
+  /// The code carries the token (+ key); it is verified before
+  /// anything is written, same as the QR scan path.
+  Future<void> _pasteJoin() async {
+    final raw = _pasteCtrl.text.trim();
+    if (raw.isEmpty) return;
+    PairingPayload payload;
+    try {
+      payload = PairingPayload.decode(raw);
+    } on PairingError catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+      return;
+    }
+    setState(() => _joining = true);
+    final err = await widget.sync.joinViaQr(payload);
+    if (!mounted) return;
+    setState(() => _joining = false);
+    if (err == null) {
+      _tokenCtrl.text = widget.settings.token;
+      _serverCtrl.text = widget.settings.serverUrl;
+      _nameCtrl.text = widget.settings.userName;
+      _pasteCtrl.clear();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('配对码加入成功，开始同步')),
+      );
+      setState(() {});
+    } else {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(err)));
+    }
+  }
+
+  /// Rotate the master key, with two confirmations: other devices must
+  /// re-pair, and the old encrypted history becomes unreadable.
+  Future<void> _rotateKey() async {
+    final first = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('重置加密密钥？'),
+        content: const Text(
+          '重置后会生成一把新密钥。其他设备需要重新扫码配对，'
+          '才能继续同步；服务器上旧的加密历史将无法再解密。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('继续'),
+          ),
+        ],
+      ),
+    );
+    if (first != true || !mounted) return;
+    final second = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('最后确认'),
+        content: const Text('旧的历史将永久无法解密，确定要重置吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认重置'),
+          ),
+        ],
+      ),
+    );
+    if (second != true || !mounted) return;
+    setState(() => _rotating = true);
+    final err = await widget.sync.rotateKey();
+    if (!mounted) return;
+    setState(() => _rotating = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(err ?? '加密密钥已重置，其他设备需要重新扫码配对')),
+    );
+    setState(() {});
   }
 
   Future<void> _scanQr() async {
@@ -172,6 +265,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 8),
             const Text('先申请或填写 token，才能显示配对二维码。'),
           ],
+          const SizedBox(height: 12),
+          TextField(
+            controller: _pasteCtrl,
+            decoration: const InputDecoration(
+              labelText: '粘贴配对码',
+              hintText: '没有摄像头时，把另一台设备显示的配对码文字粘贴到这里',
+              border: OutlineInputBorder(),
+            ),
+            maxLines: 3,
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton(
+              onPressed: _joining ? null : _pasteJoin,
+              child: Text(_joining ? '加入中…' : '用配对码加入'),
+            ),
+          ),
           if (widget.settings.pairedDevices.isNotEmpty) ...[
             const SizedBox(height: 16),
             Text('已配对的设备',
@@ -182,6 +293,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
               (d) => Text('通过扫码加入：${d.name}'),
             ),
           ],
+          const SizedBox(height: 24),
+          ListenableBuilder(
+            listenable: widget.sync,
+            builder: (context, _) {
+              final sync = widget.sync;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('端到端加密',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  if (sync.needsKeyPairing) ...[
+                    const Text(
+                      '这台设备还没有加密密钥，无法读写已加密的内容。'
+                      '请用已配对的设备打开“显示配对二维码”，用本机扫码加入。',
+                      style: TextStyle(color: Colors.red),
+                    ),
+                  ] else if (sync.encryptionOn) ...[
+                    const Text(
+                        '已开启：剪贴板内容在发出前加密，服务器只能看到密文。'),
+                    const SizedBox(height: 4),
+                    Text('密钥指纹：${sync.kid}'),
+                  ] else ...[
+                    const Text('尚未开启：下次同步时会自动生成密钥并加密历史。'),
+                  ],
+                  const SizedBox(height: 8),
+                  const Text(
+                    '密钥只保存在各台设备上，不会上传到服务器。'
+                    '换手机前，先用旧设备扫码带新设备入伙；'
+                    '如果所有设备都丢了，历史就再也打不开了。',
+                  ),
+                  if (sync.encryptionOn) ...[
+                    const SizedBox(height: 12),
+                    OutlinedButton(
+                      onPressed: _rotating ? null : _rotateKey,
+                      child: Text(_rotating ? '重置中…' : '重置加密密钥'),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
           const SizedBox(height: 24),
           Text('手动填写（高级设置）',
               style: Theme.of(context).textTheme.titleMedium),

@@ -45,12 +45,19 @@ class PairingPayload {
     final key = json['key'];
     String? keyStr;
     if (key != null) {
+      // Phase 2 master key: base64 of exactly 32 bytes. Anything
+      // else is malformed — a short or truncated key must never be
+      // accepted and then fail mysteriously at decrypt time.
       if (key is! String || key.isEmpty) {
         throw const PairingError('二维码里的加密密钥格式不对');
       }
       try {
-        base64.decode(key);
-      } catch (_) {
+        final bytes = base64.decode(key);
+        if (bytes.length != 32) {
+          throw const PairingError('二维码里的加密密钥格式不对');
+        }
+      } catch (e) {
+        if (e is PairingError) rethrow;
         throw const PairingError('二维码里的加密密钥格式不对');
       }
       keyStr = key;

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'api.dart';
 import 'clipboard_listener.dart';
+import 'crypto_vault.dart';
 import 'pairing.dart';
 import 'settings_store.dart';
 
@@ -29,15 +30,19 @@ const int maxTextChars = 200000;
 ///    failed adopt with no persisted hash, pushes are refused until a
 ///    successful pull establishes it (B2).
 class SyncService extends ChangeNotifier {
-  SyncService(this.settings, {ClipApi? api, ClipboardListener? listener})
+  SyncService(this.settings,
+      {ClipApi? api, ClipboardListener? listener, CryptoVault? vault})
       : _apiOverride = api,
-        _listener = listener ?? ClipboardListener() {
+        _listener = listener ?? ClipboardListener(),
+        _vault = vault ?? CryptoVault() {
     _lastHash = settings.lastHash;
+    _masterKey = CryptoVault.keyFromBase64(settings.masterKeyBase64);
   }
 
   final SettingsStore settings;
   final ClipApi? _apiOverride;
   final ClipboardListener _listener;
+  final CryptoVault _vault;
 
   ClipApi get _api =>
       _apiOverride ??
@@ -74,6 +79,46 @@ class SyncService extends ChangeNotifier {
   bool get isPaused =>
       _pausedUntil != null && DateTime.now().isBefore(_pausedUntil!);
 
+  /// Phase 2 E2E master key, in memory only. The canonical copy lives
+  /// in flutter_secure_storage (SettingsStore.masterKeyBase64); this
+  /// cache is dropped whenever the token changes or the key rotates.
+  Uint8List? _masterKey;
+
+  /// True when the server already holds v2 ciphertext but this device
+  /// has no key: it must scan a paired device's QR code before it can
+  /// read or write anything. Never auto-generate a key in this state —
+  /// two keys for one account would split history into mutually
+  /// unreadable halves.
+  bool _needsKeyPairing = false;
+  bool get needsKeyPairing => _needsKeyPairing;
+
+  /// True once this device holds the master key (encryption on).
+  bool get encryptionOn => _masterKey != null;
+
+  /// Key id of the current master key ('' when there is none).
+  String get kid =>
+      _masterKey == null ? '' : CryptoVault.kidOf(_masterKey!);
+
+  /// Dedup fingerprint of local text: HMAC(key, text) when encryption
+  /// is on, plain sha256 otherwise. This is what `_lastHash` holds, so
+  /// the comparison must use the same function on both sides (B1/B2).
+  String _fingerprintOf(String text) => _masterKey == null
+      ? hashOf(text)
+      : CryptoVault.fingerprint(_masterKey!, text);
+
+  /// A pairing code must never be synced to the server: it carries a
+  /// token (+ key) and may only travel by QR or manual paste. The
+  /// showing device's own clipboard listener would otherwise push it
+  /// up as a clip the moment the user copies the code text.
+  static bool _looksLikePairingCode(String text) {
+    try {
+      PairingPayload.decode(text);
+      return true;
+    } on PairingError {
+      return false;
+    }
+  }
+
   static String hashOf(String text) =>
       sha256.convert(utf8.encode(text)).toString();
 
@@ -84,6 +129,8 @@ class SyncService extends ChangeNotifier {
       switch (e.statusCode) {
         case 401:
           return 'token 无效，请检查设置';
+        case 409:
+          return '服务器已启用加密，请扫码配对获取密钥';
         case 413:
           return '内容超 200KB，无法同步';
         case 429:
@@ -136,6 +183,238 @@ class SyncService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _loadKeyFromSettings() {
+    if (_masterKey != null) return;
+    _masterKey = CryptoVault.keyFromBase64(settings.masterKeyBase64);
+  }
+
+  Future<void> _storeKey(Uint8List key) async {
+    _masterKey = key;
+    settings.masterKeyBase64 = CryptoVault.keyToBase64(key);
+    await settings.save();
+  }
+
+  Future<void> _dropKey() async {
+    _masterKey = null;
+    settings.masterKeyBase64 = '';
+    await settings.save();
+  }
+
+  /// After a (new) key is adopted, the persisted `_lastHash` may be a
+  /// fingerprint under the old scheme (plain sha256 from v1, or HMAC
+  /// under a rotated-out key this device still holds). If the local
+  /// clipboard — or the server's current v1 clip — still holds the last
+  /// synced text, re-fingerprint it under the new key. Without this,
+  /// adopt would mistake already-synced local text for new content
+  /// and push it over the server's newer clip (a B1/B2-class bug).
+  /// When neither matches, the local text (if any) is genuinely newer
+  /// than the last sync, so pushing it is correct and no translation
+  /// is needed.
+  Future<void> _translateLastHash(Uint8List newKey,
+      {Clip? serverLatest}) async {
+    if (_lastHash.isEmpty) return;
+    if (serverLatest != null &&
+        serverLatest.version != 2 &&
+        serverLatest.hash == _lastHash &&
+        serverLatest.text.isNotEmpty) {
+      _setLastHash(CryptoVault.fingerprint(newKey, serverLatest.text));
+      return;
+    }
+    final local = await _readClipboard();
+    if (local == null || local.isEmpty) return;
+    final matches = hashOf(local) == _lastHash ||
+        (_masterKey != null &&
+            CryptoVault.fingerprint(_masterKey!, local) == _lastHash);
+    if (matches) {
+      _setLastHash(CryptoVault.fingerprint(newKey, local));
+    }
+  }
+
+  /// First-run encryption setup (Phase 2, plan §2.6). Runs before any
+  /// push/pull decision in adopt. Returns true when the device may
+  /// proceed, false when it must stop (needs pairing, or the server
+  /// could not be reached — status already set either way).
+  ///
+  /// The generate-vs-pair rule is the whole point: a device with no
+  /// key generates one ONLY when the server holds no v2 content yet.
+  /// If any v2 clip exists, another device already turned encryption
+  /// on and this device must scan its QR code instead.
+  Future<bool> _ensureEncryption() async {
+    _loadKeyFromSettings();
+    if (_masterKey != null) return true;
+    Clip? latest;
+    List<Clip> hist = [];
+    try {
+      latest = await _api.latest();
+      hist = await _api.history(limit: 100);
+    } on ApiException catch (e) {
+      _recordFailure(e);
+      return false;
+    } catch (e) {
+      _recordFailure(e);
+      return false;
+    }
+    _serverKnown = true;
+    final hasV2 =
+        (latest?.version == 2) || hist.any((c) => c.version == 2);
+    if (hasV2) {
+      _needsKeyPairing = true;
+      status = SyncStatus.error;
+      statusMessage = '这台设备还没有加密密钥，请用已配对的设备打开配对二维码扫码';
+      notifyListeners();
+      return false;
+    }
+    final key = await _vault.generateKey();
+    await _storeKey(key);
+    _needsKeyPairing = false;
+    // The persisted hash is still v1 sha256: translate it before any
+    // push/pull decision (see _translateLastHash).
+    await _translateLastHash(key, serverLatest: latest);
+    final v1 = hist
+        .where((c) => c.version != 2 && c.text.isNotEmpty)
+        .toList();
+    if (v1.isNotEmpty) {
+      final err = await _migrateHistory(v1);
+      if (err != null) {
+        // 409 already handled inside _migrateHistory (key dropped,
+        // needs-pairing set). Any other failure retries on next launch;
+        // new content still syncs as v2 in the mixed window.
+        if (_masterKey == null) return false;
+        statusMessage = err;
+        notifyListeners();
+      }
+    }
+    return true;
+  }
+
+  /// Client-side migration: encrypt this user's v1 history locally and
+  /// replace it on the server with v2 envelopes (plan §2.6). The server
+  /// never touches plaintext. Returns null on success, or a
+  /// plain-language error. On 409 (another device migrated first with
+  /// a different key) the local key is dropped and the device falls
+  /// back to needs-pairing — no partial state is kept.
+  Future<String?> _migrateHistory(List<Clip> v1items) async {
+    final key = _masterKey;
+    if (key == null) return '还没有加密密钥，无法迁移历史';
+    final envelopes = <Map<String, dynamic>>[];
+    final migrated = <Clip>[];
+    for (final c in v1items) {
+      if (c.text.length > maxTextChars) continue; // server-side cap
+      final cipher = await _vault.encrypt(key, c.text);
+      envelopes.add({
+        'cipher': cipher,
+        'hash': CryptoVault.fingerprint(key, c.text),
+        'kid': kid,
+        'device': c.device,
+        'ts': c.ts,
+      });
+      migrated.add(c);
+    }
+    if (envelopes.isEmpty) return null;
+    try {
+      await _api.migrate(envelopes);
+    } on ApiException catch (e) {
+      if (e.statusCode == 409) {
+        await _dropKey();
+        _needsKeyPairing = true;
+        status = SyncStatus.error;
+        statusMessage = '另一台设备已开启加密，请用它扫码配对，不要自己生成密钥';
+        notifyListeners();
+        return statusMessage;
+      }
+      return '历史迁移失败：${friendlyError(e)}，下次启动会重试';
+    } catch (_) {
+      return '历史迁移失败：网络不通，下次启动会重试';
+    }
+    // Migrated: local state now tracks the new current (newest first).
+    final newest = envelopes.first;
+    _setLastHash(newest['hash'] as String);
+    currentClip = Clip(
+      id: '',
+      hash: newest['hash'] as String,
+      text: migrated.first.text,
+      device: newest['device'] as String,
+      ts: newest['ts'] as String,
+      changed: true,
+      cipher: newest['cipher'] as String,
+      kid: newest['kid'] as String,
+      version: 2,
+    );
+    return null;
+  }
+
+  /// Rotate the master key (plan §2.5). Other devices see an unknown
+  /// kid on their next pull and are prompted to re-pair. Old ciphertext
+  /// stays on the server but nobody can read it; it is deleted by
+  /// Phase 3's clear-history endpoint. Returns null on success.
+  Future<String?> rotateKey() async {
+    if (!settings.isConfigured) return '请先配置服务器地址和 token';
+    try {
+      final key = await _vault.generateKey();
+      await _storeKey(key);
+      _needsKeyPairing = false;
+      _lastHash = '';
+      settings.lastHash = '';
+      await settings.saveLastHash();
+      currentClip = null;
+      history = [];
+      _serverKnown = false;
+      status = SyncStatus.idle;
+      statusMessage = '加密密钥已重置，其他设备需要重新扫码配对';
+      notifyListeners();
+      final ok = await adoptServerState();
+      if (ok) {
+        // Adopt may have overwritten the message while reading the
+        // old-kid clip (this device holds the new key; it does not
+        // need to re-pair). The rotation message is the right one here.
+        status = SyncStatus.ok;
+        statusMessage = '加密密钥已重置，其他设备需要重新扫码配对';
+        notifyListeners();
+      }
+      return null;
+    } catch (_) {
+      return '重置密钥失败，请稍后重试';
+    }
+  }
+
+  /// Decrypt a v2 server clip into a plaintext clip. Returns null when
+  /// this device cannot read it (no key / rotated key / corrupt):
+  /// the caller records the server hash and leaves the clipboard
+  /// alone. Never throws, never returns partial plaintext.
+  Future<Clip?> _readableClip(Clip clip) async {
+    if (clip.version != 2) return clip;
+    final key = _masterKey;
+    if (key == null) {
+      _needsKeyPairing = true;
+      statusMessage = '这台设备还没有加密密钥，请用已配对的设备打开配对二维码扫码';
+      notifyListeners();
+      return null;
+    }
+    if (clip.kid.isNotEmpty && clip.kid != kid) {
+      statusMessage = '加密密钥已更换，请重新扫码配对';
+      notifyListeners();
+      return null;
+    }
+    try {
+      final text = await _vault.decrypt(key, clip.cipher);
+      return Clip(
+        id: clip.id,
+        hash: clip.hash,
+        text: text,
+        device: clip.device,
+        ts: clip.ts,
+        changed: clip.changed,
+        cipher: clip.cipher,
+        kid: clip.kid,
+        version: 2,
+      );
+    } on CryptoError catch (e) {
+      statusMessage = e.message;
+      notifyListeners();
+      return null;
+    }
+  }
+
   /// null = no usable text: clipboard empty, holds an image/file, or the
   /// read failed (e.g. Windows clipboard locked by another app).
   /// '' = genuinely empty text. Callers must skip writes/pushes on null —
@@ -164,6 +443,9 @@ class SyncService extends ChangeNotifier {
   /// Returns true when the server state is established.
   Future<bool> _adoptLocked() async {
     try {
+      // Encryption first: a keyless device either generates a key
+      // (fresh account) or stops here for QR pairing (v2 exists).
+      if (!await _ensureEncryption()) return false;
       final local = await _readClipboard();
       final serverClip = await _api.latest();
       _serverKnown = true;
@@ -171,7 +453,7 @@ class SyncService extends ChangeNotifier {
       var oversize = false;
       if (local != null &&
           local.isNotEmpty &&
-          (_lastHash.isEmpty || hashOf(local) != _lastHash)) {
+          (_lastHash.isEmpty || _fingerprintOf(local) != _lastHash)) {
         if (local.length > maxTextChars) {
           // Can't sync it (server would 413); keep it in the clipboard
           // and fall through to adopt the server state below.
@@ -185,16 +467,27 @@ class SyncService extends ChangeNotifier {
           return true;
         }
       }
-      if (serverClip != null && serverClip.text.isNotEmpty) {
-        // Write only when we actually hold text — never over an image,
-        // and never over text too big to sync (B1/B4).
-        if (serverClip.hash != _lastHash && local != null && !oversize) {
-          await _writeClipboard(serverClip.text);
-        }
-        if (serverClip.hash != _lastHash) {
+      if (serverClip != null) {
+        final readable = await _readableClip(serverClip);
+        if (readable == null) {
+          // Cannot read it (no key / rotated / corrupt): record the
+          // server state so we don't loop, leave the clipboard alone.
           _setLastHash(serverClip.hash);
+          status = SyncStatus.ok;
+          lastSyncAt = DateTime.now();
+          return true;
         }
-        currentClip = serverClip;
+        if (readable.text.isNotEmpty) {
+          // Write only when we actually hold text — never over an image,
+          // and never over text too big to sync (B1/B4).
+          if (readable.hash != _lastHash && local != null && !oversize) {
+            await _writeClipboard(readable.text);
+          }
+          if (readable.hash != _lastHash) {
+            _setLastHash(readable.hash);
+          }
+          currentClip = readable;
+        }
       }
       status = SyncStatus.ok;
       if (!oversize) statusMessage = '';
@@ -209,17 +502,20 @@ class SyncService extends ChangeNotifier {
     }
   }
 
-  Future<void> adoptServerState() async {
+  /// Returns true when the adopt round completed (including the
+  /// needs-pairing stop: the server state was read, there is just
+  /// nothing to sync until the user pairs).
+  Future<bool> adoptServerState() async {
     if (!settings.isConfigured) {
       status = SyncStatus.unconfigured;
       statusMessage = '请先在设置里填写服务器地址和 token';
       notifyListeners();
-      return;
+      return false;
     }
-    if (_busy) return;
+    if (_busy) return false;
     _busy = true;
     try {
-      await _adoptLocked();
+      return await _adoptLocked();
     } finally {
       _busy = false;
       notifyListeners();
@@ -276,22 +572,62 @@ class SyncService extends ChangeNotifier {
   }
 
   Future<void> _pushText(String text) async {
-    final clip = await _api.push(text, settings.deviceName);
-    _setLastHash(clip.hash);
-    currentClip = clip;
+    if (_looksLikePairingCode(text)) {
+      // A pairing code carries a token (+ key): it must never be
+      // synced to the server as a clip.
+      return;
+    }
+    final key = _masterKey;
+    if (key != null) {
+      final cipher = await _vault.encrypt(key, text);
+      final clip = await _api.pushV2(
+        cipher: cipher,
+        hash: CryptoVault.fingerprint(key, text),
+        kid: kid,
+        device: settings.deviceName,
+      );
+      _setLastHash(clip.hash);
+      currentClip = Clip(
+        id: clip.id,
+        hash: clip.hash,
+        text: text,
+        device: clip.device,
+        ts: clip.ts,
+        changed: clip.changed,
+        cipher: clip.cipher,
+        kid: clip.kid,
+        version: 2,
+      );
+      return;
+    }
+    try {
+      final clip = await _api.push(text, settings.deviceName);
+      _setLastHash(clip.hash);
+      currentClip = clip;
+    } on ApiException catch (e) {
+      if (e.statusCode == 409) {
+        // Server migrated while this device still had no key: stop
+        // pushing plaintext and ask for a QR pairing.
+        _needsKeyPairing = true;
+      }
+      rethrow;
+    }
   }
 
   /// Push local text when it changed since the last sync.
   /// Returns true when the push was skipped because the text is oversize
   /// (the caller must still run the poll — B4).
   Future<bool> _pushIfChanged() async {
+    if (_needsKeyPairing) return false;
     if (!_serverKnown && _lastHash.isEmpty) {
       // Server state unknown and nothing persisted (B2): pushing blind
       // could clobber a newer server clip with stale local text.
       return false;
     }
     final local = await _readClipboard();
-    if (local == null || local.isEmpty || hashOf(local) == _lastHash) {
+    if (local == null ||
+        local.isEmpty ||
+        _fingerprintOf(local) == _lastHash) {
       return false;
     }
     if (local.length > maxTextChars) {
@@ -308,18 +644,26 @@ class SyncService extends ChangeNotifier {
     final clip = await _api.latest(since: _lastHash);
     _serverKnown = true;
     if (clip == null || !clip.changed) return;
-    if (clip.text.isEmpty || clip.hash == _lastHash) return;
+    if (clip.hash == _lastHash) return;
+    final readable = await _readableClip(clip);
+    if (readable == null) {
+      // Cannot read it (no key / rotated / corrupt): record the server
+      // state so we don't loop, leave the clipboard alone.
+      _setLastHash(clip.hash);
+      return;
+    }
+    if (readable.text.isEmpty) return;
     // Don't clobber a non-text clipboard (image/file) or text too big
     // to sync: record the server state but leave the clipboard alone.
     final local = await _readClipboard();
     if (local == null || local.length > maxTextChars) {
-      _setLastHash(clip.hash);
-      currentClip = clip;
+      _setLastHash(readable.hash);
+      currentClip = readable;
       return;
     }
-    await _writeClipboard(clip.text);
-    _setLastHash(clip.hash);
-    currentClip = clip;
+    await _writeClipboard(readable.text);
+    _setLastHash(readable.hash);
+    currentClip = readable;
   }
 
   Future<void> _tickOnce() async {
@@ -467,8 +811,27 @@ class SyncService extends ChangeNotifier {
   Future<void> refreshHistory() async {
     if (!settings.isConfigured) return;
     try {
-      history = await _api.history(limit: 20);
-      if (statusMessage.startsWith('拉取历史失败')) statusMessage = '';
+      final raw = await _api.history(limit: 20);
+      final items = <Clip>[];
+      var skipped = 0;
+      for (final c in raw) {
+        if (c.version == 2) {
+          final readable = await _readableClip(c);
+          if (readable == null) {
+            skipped++;
+            continue;
+          }
+          items.add(readable);
+        } else {
+          items.add(c);
+        }
+      }
+      history = items;
+      if (skipped > 0) {
+        statusMessage = '有 $skipped 条历史无法解密（密钥已更换或损坏），请重新扫码配对';
+      } else if (statusMessage.startsWith('拉取历史失败')) {
+        statusMessage = '';
+      }
     } catch (e) {
       statusMessage = '拉取历史失败：${friendlyError(e)}';
     }
@@ -490,6 +853,10 @@ class SyncService extends ChangeNotifier {
     _lastHash = '';
     settings.lastHash = '';
     await settings.saveLastHash();
+    // The key belongs to the old account: drop it too, or the new
+    // account's clips would be encrypted under the wrong key.
+    await _dropKey();
+    _needsKeyPairing = false;
     currentClip = null;
     history = [];
     _serverKnown = false;
@@ -523,10 +890,13 @@ class SyncService extends ChangeNotifier {
       // State unknown; the next sync round retries the push.
       return null;
     }
+    if (_looksLikePairingCode(clip.text)) {
+      statusMessage = '配对码已复制到剪切板，不会同步到服务器';
+      notifyListeners();
+      return '已复制到剪切板，配对码不会同步';
+    }
     try {
-      final pushed = await _api.push(clip.text, settings.deviceName);
-      _setLastHash(pushed.hash);
-      currentClip = pushed;
+      await _pushText(clip.text);
       status = SyncStatus.ok;
       statusMessage = '已恢复历史内容';
       lastSyncAt = DateTime.now();
@@ -632,6 +1002,27 @@ class SyncService extends ChangeNotifier {
     await settings.save();
     if (payload.token != oldToken || settings.serverUrl != oldUrl) {
       await resetForTokenChange();
+    }
+    // Phase 2 key adoption: the QR may carry the master key. Adopt it
+    // only after /me verified — a wrong code must never leave a key
+    // behind. A null key means a Phase 1 code (or a device with no key
+    // yet); the generate-or-pair rule in adopt then applies.
+    // Translate the persisted hash BEFORE storing the new key, while
+    // _masterKey is still the previous key (needed for the HMAC_old
+    // check). Do NOT clear _lastHash: after translation it still
+    // describes the last synced text (for a token change, the reset
+    // above already cleared it).
+    final newKey = CryptoVault.keyFromBase64(payload.key);
+    if (newKey != null) {
+      Clip? serverLatest;
+      try {
+        serverLatest = await checkApi.latest();
+      } catch (_) {
+        serverLatest = null;
+      }
+      await _translateLastHash(newKey, serverLatest: serverLatest);
+      await _storeKey(newKey);
+      _needsKeyPairing = false;
     }
     if (payload.name.isNotEmpty) {
       await settings.addPairedDevice(payload.name);

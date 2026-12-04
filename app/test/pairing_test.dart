@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:clip_sync/api.dart';
 import 'package:clip_sync/pairing.dart';
 import 'package:clip_sync/settings_store.dart';
@@ -132,6 +134,21 @@ void main() {
           () => PairingPayload.decode(raw),
           throwsA(isA<PairingError>()),
           reason: 'should reject: $raw',
+        );
+      }
+    });
+
+    test('decode rejects keys that are not exactly 32 bytes', () {
+      // 31 bytes and 33 bytes, base64-encoded. A truncated or padded
+      // key must never be accepted and then fail at decrypt time.
+      final shortKey = base64.encode(List<int>.generate(31, (i) => i));
+      final longKey = base64.encode(List<int>.generate(33, (i) => i));
+      for (final k in [shortKey, longKey]) {
+        expect(
+          () => PairingPayload.decode(
+              '{"v": 2, "server": "http://x", "token": "t", "key": "$k"}'),
+          throwsA(isA<PairingError>()),
+          reason: 'should reject key of ${base64.decode(k).length} bytes',
         );
       }
     });

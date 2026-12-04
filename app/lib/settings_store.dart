@@ -39,6 +39,7 @@ class SettingsStore {
   static const _kUserName = 'user_name';
   static const _kLastHash = 'last_sync_hash';
   static const _kToken = 'clip_sync_token';
+  static const _kMasterKey = 'clip_master_key';
   static const _kPairedDevices = 'paired_devices';
 
   final _secure = const FlutterSecureStorage();
@@ -48,6 +49,15 @@ class SettingsStore {
   String token = '';
   String userId = '';
   String userName = '';
+
+  /// Phase 2 E2E master key (base64, 32 bytes). Lives ONLY in the OS
+  /// keychain / credential store, next to the token — never in
+  /// SharedPreferences, never in a plain file, never uploaded.
+  /// '' means this device has no key yet (fresh install, or it joined
+  /// before encryption existed and still needs a QR pairing).
+  String masterKeyBase64 = '';
+
+  bool get hasMasterKey => masterKeyBase64.isNotEmpty;
 
   /// Hash of the last clip both sides agreed on. Persisted so a restart
   /// can tell "local text I already synced" apart from "new local text"
@@ -89,6 +99,7 @@ class SettingsStore {
     autoSync = prefs.getBool(_kAutoSync) ?? true;
     pairedDevices = _decodePairedDevices(prefs.getString(_kPairedDevices));
     token = await _secure.read(key: _kToken) ?? '';
+    masterKeyBase64 = await _secure.read(key: _kMasterKey) ?? '';
   }
 
   static List<PairedDevice> _decodePairedDevices(String? raw) {
@@ -134,6 +145,11 @@ class SettingsStore {
       await _secure.delete(key: _kToken);
     } else {
       await _secure.write(key: _kToken, value: token);
+    }
+    if (masterKeyBase64.isEmpty) {
+      await _secure.delete(key: _kMasterKey);
+    } else {
+      await _secure.write(key: _kMasterKey, value: masterKeyBase64);
     }
   }
 
