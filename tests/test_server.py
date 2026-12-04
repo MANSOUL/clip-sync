@@ -1,7 +1,8 @@
 """clip-sync 服务端测试（标准库 unittest）。
 
 起真服务器（临时端口 + 临时数据目录 + 测试 token），测协议：
-鉴权、推拉往返、去重、since 轮询、历史、非法输入、空态。
+鉴权、推拉往返、去重、since 轮询、历史、非法输入、空态，
+以及多用户：token 隔离、自动发 token、限速、人数上限、主人数据迁移。
 """
 import json
 import os
@@ -37,11 +38,17 @@ def _req(port, method, path, body=None, token="test-token"):
         return e.code, json.loads(raw) if raw else None
 
 
+def _fresh_manager(**kwargs):
+    tmp = tempfile.mkdtemp(prefix="clip-sync-test-")
+    kwargs.setdefault("owner_token", "test-token")
+    return srv.StoreManager(Path(tmp), **kwargs)
+
+
 class TestClipSync(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.mkdtemp(prefix="clip-sync-test-")
-        srv.STORE = srv.Store(Path(tmp))
+        srv.MANAGER = srv.StoreManager(Path(tmp), owner_token="test-token")
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever,
@@ -64,19 +71,32 @@ class TestClipSync(unittest.TestCase):
         self.assertEqual(
             self.req("POST", "/clip", {"text": "x"}, token=None)[0], 401)
 
+    def test_me_returns_identity(self):
+        code, body = self.req("GET", "/me")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["user_id"], "owner")
+        grant = self._request_token("查身份")
+        code, body = self.req("GET", "/me", token=grant["token"])
+        self.assertEqual(code, 200)
+        self.assertEqual(body["user_id"], grant["user_id"])
+        self.assertEqual(body["name"], "查身份")
+
+    def test_me_401_without_token(self):
+        self.assertEqual(self.req("GET", "/me", token=None)[0], 401)
+        self.assertEqual(self.req("GET", "/me", token="nope")[0], 401)
+
     def test_wrong_token_is_401(self):
         self.assertEqual(self.req("GET", "/clip", token="nope")[0], 401)
 
     def test_empty_clip_is_204(self):
         # 空态用独立服务器测，不依赖测试执行顺序。
-        tmp = tempfile.mkdtemp(prefix="clip-sync-test-empty-")
-        old = srv.STORE
-        srv.STORE = srv.Store(Path(tmp))
+        old = srv.MANAGER
+        srv.MANAGER = _fresh_manager()
         try:
             code, _ = self.req("GET", "/clip")
             self.assertEqual(code, 204)
         finally:
-            srv.STORE = old
+            srv.MANAGER = old
 
     def test_push_and_pull_roundtrip(self):
         code, clip = self.req("POST", "/clip",
@@ -141,6 +161,105 @@ class TestClipSync(unittest.TestCase):
         self.assertEqual(
             self.req("POST", "/clip", {"text": "x" * 300000})[0], 413)
         self.assertEqual(self.req("GET", "/nope")[0], 404)
+
+    # ---- 多用户 ----
+
+    def _request_token(self, name="测试用户"):
+        code, body = self.req("POST", "/request-token",
+                              {"name": name, "device": "test"}, token=None)
+        self.assertEqual(code, 201, body)
+        self.assertTrue(body["user_id"].startswith("u_"))
+        self.assertTrue(len(body["token"]) >= 32)
+        self.assertEqual(body["name"], name)
+        return body
+
+    def test_request_token_issues_working_token(self):
+        grant = self._request_token()
+        code, clip = self.req("POST", "/clip", {"text": "新用户第一条"},
+                              token=grant["token"])
+        self.assertEqual(code, 200)
+        self.assertEqual(clip["text"], "新用户第一条")
+        code, got = self.req("GET", "/clip", token=grant["token"])
+        self.assertEqual(got["text"], "新用户第一条")
+
+    def test_users_are_isolated(self):
+        grant = self._request_token("隔离用户")
+        self.req("POST", "/clip", {"text": "只属于新用户的秘密"},
+                 token=grant["token"])
+        # 主人看不到新用户的内容。
+        _, body = self.req("GET", "/history?limit=100")
+        texts = [c["text"] for c in body["clips"]]
+        self.assertNotIn("只属于新用户的秘密", texts)
+        # 新用户也看不到主人的历史。
+        _, body = self.req("GET", "/history?limit=100",
+                           token=grant["token"])
+        texts = [c["text"] for c in body["clips"]]
+        self.assertEqual(texts, ["只属于新用户的秘密"])
+
+    def test_request_token_name_sanitized(self):
+        code, body = self.req("POST", "/request-token",
+                              {"name": "  a/b\\c  " * 10, "device": "test"},
+                              token=None)
+        self.assertEqual(code, 201, body)
+        self.assertNotIn("/", body["name"])
+        self.assertNotIn("\\", body["name"])
+        self.assertLessEqual(len(body["name"]), srv.MAX_NAME)
+
+    def test_request_token_empty_body_ok(self):
+        # 不填昵称也能申请。
+        code, body = self.req("POST", "/request-token", token=None)
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body["name"], "")
+
+    def test_rate_limit_after_five(self):
+        # 独立 manager 测，避免与其他测试共用同一 IP 的额度。
+        old = srv.MANAGER
+        srv.MANAGER = _fresh_manager()
+        try:
+            for i in range(5):
+                code, _ = self.req("POST", "/request-token",
+                                   {"name": f"u{i}"}, token=None)
+                self.assertEqual(code, 201)
+            code, body = self.req("POST", "/request-token",
+                                  {"name": "第六个"}, token=None)
+            self.assertEqual(code, 429)
+            self.assertEqual(body["error"], "too many requests")
+        finally:
+            srv.MANAGER = old
+
+    def test_user_cap_enforced(self):
+        # max_users=2：主人占 1 个名额，再申请 1 个就满。
+        old = srv.MANAGER
+        srv.MANAGER = _fresh_manager(max_users=2)
+        try:
+            code, _ = self.req("POST", "/request-token",
+                               {"name": "第一个"}, token=None)
+            self.assertEqual(code, 201)
+            code, body = self.req("POST", "/request-token",
+                                  {"name": "第二个"}, token=None)
+            self.assertEqual(code, 429)
+            self.assertEqual(body["error"], "server full")
+        finally:
+            srv.MANAGER = old
+
+    def test_owner_migration_preserves_data(self):
+        # 单用户时代的顶层文件，启动时挪进 users/owner/，内容不变。
+        tmp = Path(tempfile.mkdtemp(prefix="clip-sync-test-mig-"))
+        row = {"id": "m1", "hash": "mh1", "text": "主人旧数据",
+               "device": "mac", "ts": "2026-12-01T00:00:00+00:00"}
+        (tmp / "current.json").write_text(
+            json.dumps(row, ensure_ascii=False), encoding="utf-8")
+        (tmp / "history.jsonl").write_text(
+            json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        mgr = srv.StoreManager(tmp, owner_token="test-token")
+        self.assertFalse((tmp / "current.json").exists())
+        self.assertFalse((tmp / "history.jsonl").exists())
+        self.assertEqual(
+            mgr.store_for("owner").latest()["text"], "主人旧数据")
+        # 再建一个 manager（模拟重启）：已迁移过，不动已有数据。
+        mgr2 = srv.StoreManager(tmp, owner_token="test-token")
+        self.assertEqual(
+            mgr2.store_for("owner").latest()["text"], "主人旧数据")
 
 
 if __name__ == "__main__":

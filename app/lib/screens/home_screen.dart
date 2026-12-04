@@ -1,5 +1,4 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 
 import '../settings_store.dart';
 import '../sync_service.dart';
@@ -104,8 +103,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         Expanded(child: Text(_statusText(sync))),
                       ],
                     ),
-                    if (sync.statusMessage.isNotEmpty &&
-                        sync.status != SyncStatus.ok) ...[
+                    if (sync.statusMessage.isNotEmpty) ...[
                       const SizedBox(height: 8),
                       Text(
                         sync.statusMessage,
@@ -133,6 +131,26 @@ class _HomeScreenState extends State<HomeScreen> {
                         label: const Text('立即同步'),
                       ),
                     ),
+                    if (sync.status == SyncStatus.unconfigured) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton(
+                          onPressed: () async {
+                            await Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => SettingsScreen(
+                                  settings: widget.settings,
+                                  sync: sync,
+                                ),
+                              ),
+                            );
+                            setState(() {});
+                          },
+                          child: const Text('没有 token？申请一个'),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -190,12 +208,15 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     subtitle: Text('${clip.device} · ${clip.ts}'),
                     onTap: () async {
-                      await Clipboard.setData(
-                        ClipboardData(text: clip.text),
-                      );
+                      // Restore through the service (B7/I8): writes the
+                      // clipboard, updates the sync state and pushes once,
+                      // so the next poll can't silently undo the tap.
+                      final err = await sync.restoreFromHistory(clip);
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('已复制到剪切板')),
+                          SnackBar(
+                            content: Text(err ?? '已恢复到剪切板'),
+                          ),
                         );
                       }
                     },

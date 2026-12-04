@@ -27,6 +27,33 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  // Native clipboard-change notifications (I10): a real OS event
+  // (WM_CLIPBOARDUPDATE) instead of Dart polling every 500ms.
+  clipboard_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "clip_sync/clipboard",
+          &flutter::StandardMethodCodec::GetInstance());
+  clipboard_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "startListening") {
+          if (!clipboard_listening_) {
+            clipboard_listening_ =
+                AddClipboardFormatListener(GetHandle()) != 0;
+          }
+          result->Success(flutter::EncodableValue(clipboard_listening_));
+        } else if (call.method_name() == "stopListening") {
+          if (clipboard_listening_) {
+            RemoveClipboardFormatListener(GetHandle());
+            clipboard_listening_ = false;
+          }
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +67,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (clipboard_listening_) {
+    RemoveClipboardFormatListener(GetHandle());
+    clipboard_listening_ = false;
+  }
+  clipboard_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -62,6 +94,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_CLIPBOARDUPDATE:
+      // Native clipboard change (I10): tell Dart to run a sync tick.
+      if (clipboard_channel_) {
+        clipboard_channel_->InvokeMethod(
+            "onClipboardChanged",
+            std::make_unique<flutter::EncodableValue>());
+      }
+      break;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

@@ -32,6 +32,40 @@ class Clip {
   final bool changed;
 }
 
+class TokenGrant {
+  const TokenGrant({
+    required this.userId,
+    required this.token,
+    required this.name,
+  });
+
+  factory TokenGrant.fromJson(Map<String, dynamic> json) {
+    return TokenGrant(
+      userId: json['user_id'] as String? ?? '',
+      token: json['token'] as String? ?? '',
+      name: json['name'] as String? ?? '',
+    );
+  }
+
+  final String userId;
+  final String token;
+  final String name;
+}
+
+class MeInfo {
+  const MeInfo({required this.userId, required this.name});
+
+  factory MeInfo.fromJson(Map<String, dynamic> json) {
+    return MeInfo(
+      userId: json['user_id'] as String? ?? '',
+      name: json['name'] as String? ?? '',
+    );
+  }
+
+  final String userId;
+  final String name;
+}
+
 class ApiException implements Exception {
   ApiException(this.statusCode, this.message);
 
@@ -108,5 +142,37 @@ class ClipApi {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Who this token belongs to (GET /me). Throws [ApiException] (401 for
+  /// a bad token, 404 on servers too old to have /me).
+  Future<MeInfo> me() async {
+    final res = await http
+        .get(Uri.parse('$baseUrl/me'), headers: _headers)
+        .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) {
+      return MeInfo.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Ask the server for a fresh token (no auth needed, auto-issued).
+  /// Throws [ApiException] with the server's status code on failure.
+  Future<TokenGrant> requestToken({
+    required String name,
+    required String device,
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/request-token'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'name': name, 'device': device}),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      return TokenGrant.fromJson(
+          jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
   }
 }

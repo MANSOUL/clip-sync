@@ -3,6 +3,8 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 
 #include <memory>
 
@@ -28,6 +30,13 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Native clipboard-change notifications (I10): the window registers
+  // as a clipboard format listener and reports WM_CLIPBOARDUPDATE to
+  // Dart over this channel. Null until OnCreate builds it.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      clipboard_channel_;
+  bool clipboard_listening_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

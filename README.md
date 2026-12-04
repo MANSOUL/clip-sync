@@ -14,6 +14,10 @@ iPhone ─┘  快捷指令点一下（推 + 拉）
 ```
 
 - 服务器只认 token（`Authorization: Bearer <token>`），没有它什么都读不到。
+- 多用户：每人一个 token，各自的剪切板互相隔离。App 里点“申请 token”
+  就能自动领一个（`POST /request-token`，不鉴权；每 IP 每小时最多 5 个，
+  全站最多 200 个用户）。服务器 `CLIP_TOKEN` 是主人的 token，
+  对应 `owner`，旧数据已自动迁进主人的目录。
 - 防回环：每条剪切内容有 sha256 hash，客户端只在本地 hash 与“上次
   同步的 hash”不同时才推，拉到不同的 hash 才写剪贴板——A 推给 B，
   B 不会再原样推回来。
@@ -39,7 +43,8 @@ iPhone）打开 App 自动同步一次 + 手动“立即同步”——系统不
   Actions 里下载每次构建的 artifacts。iPhone 没有现成安装包，
   需要按 `app/README.md` 里的免费方法自己编（Xcode + 个人 Apple ID）。
 - 首次打开 App 要填服务器地址（默认 `http://8.148.235.80:8899`）和
-  token（和服务器 `CLIP_TOKEN` 相同）；token 只存在系统钥匙串里。
+  token；没有 token 就在设置里点“申请 token”，填个昵称就能自动领一个；
+  token 只存在系统钥匙串里。
 - 详细说明、本地编译和 iPhone 安装步骤见 `app/README.md`。
 
 ## 服务器（已部署）
@@ -50,7 +55,8 @@ iPhone）打开 App 自动同步一次 + 手动“立即同步”——系统不
   改它 + 重启容器 + 各端配置同步改。
 - 看日志：`docker logs clip-sync`（日志只记请求行，不记剪切内容）。
 - 接口：`POST /clip`、`GET /clip?since=<hash>`、`GET /history?limit=20`、
-  `GET /health`（不鉴权，只报存活）。
+  `GET /health`（不鉴权，只报存活）、`POST /request-token`（不鉴权，
+  自动发 token）。
 
 ## 各端安装
 
