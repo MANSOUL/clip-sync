@@ -42,6 +42,8 @@ class SettingsStore {
   static const _kDeviceId = 'device_id';
   static const _kMasterKey = 'clip_master_key';
   static const _kPairedDevices = 'paired_devices';
+  static const _kPuppyCollapsed = 'puppy_collapsed';
+  static const _kDeviceNamed = 'device_named';
 
   final _secure = const FlutterSecureStorage();
 
@@ -79,6 +81,13 @@ class SettingsStore {
   /// device-list prototype (Phase 1).
   List<PairedDevice> pairedDevices = [];
 
+  /// 首页小狗状态区是否收起（UI 改版：状态区可收起，省出空间）。
+  bool puppyCollapsed = false;
+
+  /// 用户是否给这台设备起过名字。没起过时，首次配对成功后会请
+  /// 用户起一个，而不是一直用平台代号。
+  bool deviceNamed = false;
+
   /// Add http:// when the user typed a bare host:port. One place only —
   /// ClipApi never normalizes, so a stored URL is always usable as-is.
   static String normalizeServerUrl(String raw) {
@@ -89,11 +98,26 @@ class SettingsStore {
   }
 
   static String defaultDeviceName() {
-    if (Platform.isMacOS) return 'mac';
-    if (Platform.isWindows) return 'windows';
-    if (Platform.isAndroid) return 'android';
-    if (Platform.isIOS) return 'iphone';
+    if (Platform.isMacOS) return 'Mac';
+    if (Platform.isWindows) return 'Windows 电脑';
+    if (Platform.isAndroid) return '安卓手机';
+    if (Platform.isIOS) return 'iPhone';
     return Platform.operatingSystem;
+  }
+
+  /// 还没起过名字时的默认名（旧的平台代号也算没起名）。
+  static bool isDefaultDeviceName(String name) {
+    const defaults = {
+      'mac',
+      'windows',
+      'android',
+      'iphone',
+      'Mac',
+      'Windows 电脑',
+      '安卓手机',
+      'iPhone',
+    };
+    return defaults.contains(name.trim());
   }
 
   Future<void> load() async {
@@ -106,6 +130,8 @@ class SettingsStore {
     userName = prefs.getString(_kUserName) ?? '';
     lastHash = prefs.getString(_kLastHash) ?? '';
     autoSync = prefs.getBool(_kAutoSync) ?? true;
+    puppyCollapsed = prefs.getBool(_kPuppyCollapsed) ?? false;
+    deviceNamed = prefs.getBool(_kDeviceNamed) ?? false;
     pairedDevices = _decodePairedDevices(prefs.getString(_kPairedDevices));
     token = await _secure.read(key: _kToken) ?? '';
     masterKeyBase64 = await _secure.read(key: _kMasterKey) ?? '';
@@ -158,6 +184,8 @@ class SettingsStore {
     await prefs.setString(_kUserName, userName.trim());
     await prefs.setString(_kLastHash, lastHash);
     await prefs.setBool(_kAutoSync, autoSync);
+    await prefs.setBool(_kPuppyCollapsed, puppyCollapsed);
+    await prefs.setBool(_kDeviceNamed, deviceNamed);
     if (token.isEmpty) {
       await _secure.delete(key: _kToken);
     } else {

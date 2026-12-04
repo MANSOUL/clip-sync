@@ -1,8 +1,8 @@
-# clip-sync：自己的四端剪切板同步（文字，端到端加密）
+# ClipPup 剪贴汪：自己的四端剪切板同步（文字 + 图片，端到端加密）
 
 安卓手机、iPhone、Mac、Windows 之间共享剪切板，自己搭，不走第三方云。
 剪贴板内容在发出前已在设备上加密，服务器只存密文。隐私政策见
-`PRIVACY.md`（App 里设置 → 隐私与数据也能看）。
+`PRIVACY.md`（App 里设置 → 安全与暗号也能看）。
 
 ## 怎么工作的
 
@@ -16,16 +16,16 @@ iPhone ─┘  快捷指令点一下（推 + 拉）
 ```
 
 - 服务器只认 token（`Authorization: Bearer <token>`），没有它什么都读不到。
-- 多用户：每人一个 token，各自的剪切板互相隔离。App 里点“申请 token”
+- 多用户：每人一个 token，各自的剪切板互相隔离。App 里点“申请加入”
   就能自动领一个（`POST /request-token`，不鉴权；每 IP 每小时最多 5 个，
   全站最多 200 个用户）。服务器 `CLIP_TOKEN` 是主人的 token，
   对应 `owner`，旧数据已自动迁进主人的目录。
 - 多设备：每台设备有自己的 token（扫码加入时自动换发）。设置 → 我的设备
-  里能看到所有设备、吊销任意一台、轮换本机 token；设备丢了就先吊销再
-  轮换加密密钥。接口：`GET /devices`、`POST /token/device`、
+  里能看到所有设备、让小汪忘掉任意一台、换个新登录；设备丢了就先忘掉再
+  换个新暗号。接口：`GET /devices`、`POST /token/device`、
   `POST /token/revoke`、`POST /token/rotate`。
 - 保留期：每人最多保留最近 100 条、最长 30 天，过期自动删除。设置 →
-  隐私与数据里能清空服务器历史（`DELETE /history`）和注销账号
+  安全与暗号里能清空服务器历史（`DELETE /history`）和注销账号
   （`DELETE /account`，删全部数据，不可恢复）。写操作记审计日志
   （只记动作、账号、IP，不记内容）。
 - 防回环：每条剪切内容有 sha256 hash，客户端只在本地 hash 与“上次
@@ -58,9 +58,12 @@ iPhone）打开 App 自动同步一次 + 手动“立即同步”——系统不
 - 安装包：GitHub Releases 里下载（打 `v*` tag 自动发版），或去
   Actions 里下载每次构建的 artifacts。iPhone 没有现成安装包，
   需要按 `app/README.md` 里的免费方法自己编（Xcode + 个人 Apple ID）。
-- 首次打开 App 要填服务器地址（默认 `http://8.148.235.80:8899`）和
-  token；没有 token 就在设置里点“申请 token”，填个昵称就能自动领一个；
-  token 只存在系统钥匙串里。
+- 首次打开 App 点“带小汪回家”：扫码加入或申请加入，服务器地址默认
+  `http://8.148.235.80:8899`，不用手填；登录只存在系统钥匙串里。
+  服务器地址、登录这些排障用的东西收在设置 → 诊断里。
+- UI 是“小狗管家”方向：首页小狗状态区（`app/assets/pup/` 四张插画），
+  暗号用四个爪印图案代替十六进制指纹。睡觉、困惑姿态目前没有专属
+  插画，暂用大头照 + 状态徽标代替。
 - 详细说明、本地编译和 iPhone 安装步骤见 `app/README.md`。
 
 ## 服务器（已部署）
@@ -139,7 +142,6 @@ nohup python3 ~/clip-sync/clip-sync.py > ~/clip-sync.log 2>&1 &
 
 ## 以后再加（没做，别等）
 
-- 图片同步（各端剪切板图片 API 不一样，逐个接）。
 - https / 走 Tailscale 内网（现在是 http + token，但内容在发出前已加密，
   公网上只能看到密文；介意的话下一步就上 https）。
 - iOS 上架 App Store（需要 Apple Developer 账号）。

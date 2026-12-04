@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../puppy_ui.dart';
 import 'screens/home_screen.dart';
 import 'settings_store.dart';
 import 'share_intent.dart';
@@ -24,8 +25,8 @@ Future<void> main() async {
     windowManager.addListener(_WindowListener());
     await windowManager.waitUntilReadyToShow(
       const WindowOptions(
-        size: Size(420, 680),
-        minimumSize: Size(360, 540),
+        size: Size(480, 760),
+        minimumSize: Size(420, 620),
         center: true,
         title: 'ClipPup',
       ),
@@ -177,7 +178,7 @@ class _ClipSyncAppState extends State<ClipSyncApp>
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'ClipPup',
-      theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
+      theme: puppyTheme(),
       home: HomeScreen(settings: widget.settings, sync: widget.sync),
     );
   }

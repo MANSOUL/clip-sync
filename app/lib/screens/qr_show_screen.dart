@@ -1,18 +1,19 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../pairing.dart';
+import '../puppy_ui.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
 
-/// Shows this device's pairing QR code. The code is built live from
-/// the current server + token + master key (Phase 2) and is only on
-/// screen while this page is open — nothing about it is stored anywhere.
+/// 显示本机配对二维码（UI 改版，方向 1）。
 ///
-/// Without a key there is no code to show: a device joining without a
-/// key could not read the encrypted history, so the screen explains
-/// that instead of showing a keyless code. The text view is the
-/// no-camera path (Windows): the same payload as text, copyable by hand.
+/// 二维码是实时生成的，只在页面打开时存在，不存任何地方。
+/// 没有暗号时不显示二维码：没暗号的新设备读不了加密历史。
+/// 文字版配对码不再直接贴出原始 JSON——点“复制配对码”才进剪贴板。
+/// 页脚不再印服务器地址和密钥指纹，只显示暗号图案（用来和另一台
+/// 设备核对是不是同一把暗号）。
 class QrShowScreen extends StatefulWidget {
   const QrShowScreen({super.key, required this.settings, required this.sync});
 
@@ -24,8 +25,15 @@ class QrShowScreen extends StatefulWidget {
 }
 
 class _QrShowScreenState extends State<QrShowScreen> {
-  bool _showAsText = false;
   bool _refreshing = false;
+
+  Future<void> _copyCode(String code) async {
+    await Clipboard.setData(ClipboardData(text: code));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('配对码已复制，去另一台设备粘贴')),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,15 +56,15 @@ class _QrShowScreenState extends State<QrShowScreen> {
           ),
           const SizedBox(height: 8),
           const Text(
-            '不要把这个二维码发给别人：任何人扫了它，都能同步你的剪贴板，'
-            '还能解密你的历史。',
-            style: TextStyle(color: Colors.red),
+            '别把这个二维码发给别人：扫到的人能同步你的剪贴板，'
+            '还能打开你的历史。',
+            style: TextStyle(color: PuppyColors.danger),
           ),
           const SizedBox(height: 24),
           if (!hasKey) ...[
             const Text(
-              '这台设备还没有加密密钥，暂时不能配对新设备。\n'
-              '请先回首页同步一次（同步时会自动生成密钥），'
+              '这台设备还没有暗号，暂时不能配对新设备。\n'
+              '请先回首页同步一次（同步时会自动准备暗号），'
               '或者用已配对的设备扫码加入本机。',
             ),
             const SizedBox(height: 16),
@@ -69,15 +77,6 @@ class _QrShowScreenState extends State<QrShowScreen> {
                       if (mounted) setState(() => _refreshing = false);
                     },
               child: Text(_refreshing ? '同步中…' : '已同步过，重新显示'),
-            ),
-          ] else if (_showAsText) ...[
-            const Text('配对码（文字版，和二维码一样，同样不要发给别人）：'),
-            const SizedBox(height: 12),
-            SelectableText(payload.encode()),
-            const SizedBox(height: 16),
-            OutlinedButton(
-              onPressed: () => setState(() => _showAsText = false),
-              child: const Text('显示二维码'),
             ),
           ] else ...[
             Center(
@@ -93,23 +92,22 @@ class _QrShowScreenState extends State<QrShowScreen> {
             ),
             const SizedBox(height: 16),
             Center(
-              child: TextButton(
-                onPressed: () => setState(() => _showAsText = true),
-                child: const Text('没有摄像头？以文字显示配对码'),
+              child: OutlinedButton.icon(
+                onPressed: () => _copyCode(payload.encode()),
+                icon: const Icon(Icons.copy),
+                label: const Text('没有摄像头？复制配对码文字'),
               ),
             ),
           ],
           const SizedBox(height: 24),
-          Text('服务器：${widget.settings.serverUrl}'),
-          if (widget.settings.userName.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Text('当前用户：${widget.settings.userName}'),
-          ],
-          const SizedBox(height: 4),
-          Text('本设备：${widget.settings.deviceName}'),
+          Text(
+            '本设备：${friendlyDeviceName(widget.settings.deviceName)}',
+          ),
           if (hasKey) ...[
-            const SizedBox(height: 4),
-            Text('加密：已开启（密钥指纹 ${widget.sync.kid}）'),
+            const SizedBox(height: 16),
+            const Text('暗号图案（和另一台设备核对是不是同一把暗号）：'),
+            const SizedBox(height: 8),
+            PawHashRow(kid: widget.sync.kid),
           ],
         ],
       ),

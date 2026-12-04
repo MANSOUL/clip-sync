@@ -543,7 +543,7 @@ void main() {
         api: api);
     await sync.syncNow();
     expect(api.pushedTexts, isEmpty);
-    expect(sync.statusMessage, contains('200KB'));
+    expect(sync.statusMessage, contains('太大了'));
     // Poll still ran: server state adopted, oversize text left alone.
     expect(sync.lastHash, SyncService.hashOf('from server'));
     expect(clipboard.written, isEmpty);

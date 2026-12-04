@@ -191,7 +191,7 @@ class SyncService extends ChangeNotifier {
     if (_consecutiveFailures >= 3) {
       _consecutiveFailures = 0;
       _pausedUntil = DateTime.now().add(const Duration(minutes: 1));
-      statusMessage = '同步多次失败，已暂停自动同步 1 分钟，点“立即同步”可重试';
+      statusMessage = '连不上，稍后会自动再试';
     }
     notifyListeners();
   }
@@ -398,7 +398,7 @@ class SyncService extends ChangeNotifier {
       return await _api.getDevices();
     } on ApiException catch (e) {
       if (e.statusCode == 404) {
-        statusMessage = '服务器太旧，不支持设备管理，请先升级服务端';
+        statusMessage = '服务器太旧，看不到设备列表，请先升级服务器';
       } else {
         statusMessage = friendlyError(e);
       }
@@ -768,7 +768,7 @@ class SyncService extends ChangeNotifier {
           // Can't sync it (server would 413); keep it in the clipboard
           // and fall through to adopt the server state below.
           oversize = true;
-          statusMessage = '内容超 200KB，无法同步';
+          statusMessage = '这条内容太大了，同步不了';
         } else {
           await _pushText(local);
           status = SyncStatus.ok;
@@ -852,7 +852,7 @@ class SyncService extends ChangeNotifier {
   Future<bool> adoptServerState() async {
     if (!settings.isConfigured) {
       status = SyncStatus.unconfigured;
-      statusMessage = '请先在设置里填写服务器地址和 token';
+      statusMessage = '小汪还没安家，去设置里带它回家吧';
       notifyListeners();
       return false;
     }
@@ -871,7 +871,7 @@ class SyncService extends ChangeNotifier {
   Future<void> syncNow() async {
     if (!settings.isConfigured) {
       status = SyncStatus.unconfigured;
-      statusMessage = '请先在设置里填写服务器地址和 token';
+      statusMessage = '小汪还没安家，去设置里带它回家吧';
       notifyListeners();
       return;
     }
@@ -973,7 +973,7 @@ class SyncService extends ChangeNotifier {
     if (local != null && local.isNotEmpty) {
       if (_fingerprintOf(local) == _lastHash) return false;
       if (local.length > maxTextChars) {
-        statusMessage = '内容超 200KB，无法同步';
+        statusMessage = '这条内容太大了，同步不了';
         notifyListeners();
         return true;
       }
@@ -1276,9 +1276,9 @@ class SyncService extends ChangeNotifier {
     currentClip = clip;
     notifyListeners();
     if (clip.text.length > maxTextChars) {
-      statusMessage = '内容超 200KB，无法同步';
+      statusMessage = '这条内容太大了，同步不了';
       notifyListeners();
-      return '已复制到剪切板，但内容超 200KB，无法同步';
+      return '已复制到剪切板，但这条内容太大了，同步不了';
     }
     if (!_serverKnown && _lastHash.isEmpty) {
       // State unknown; the next sync round retries the push.
@@ -1354,7 +1354,7 @@ class SyncService extends ChangeNotifier {
       return;
     }
     if (text.length > maxTextChars) {
-      statusMessage = '内容超 200KB，已放到剪切板但无法同步';
+      statusMessage = '这条内容太大了，已放到剪切板但同步不了';
       notifyListeners();
       return;
     }
@@ -1455,7 +1455,7 @@ class SyncService extends ChangeNotifier {
         return '这个二维码的 token 无效，可能已过期或属于别人';
       }
       if (e.statusCode == 404) {
-        return '服务器太旧，不支持扫码配对，请先升级服务端';
+        return '服务器太旧，不支持扫码配对，请先升级服务器';
       }
       return '验证失败：${friendlyError(e)}';
     } catch (_) {

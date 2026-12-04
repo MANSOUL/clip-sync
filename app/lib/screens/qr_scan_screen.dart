@@ -116,13 +116,13 @@ class _QrScanScreenState extends State<QrScanScreen> {
                   const SizedBox(height: 8),
                 ],
                 const Text(
-                  '对准另一台设备设置页里的配对二维码。',
+                  '对准另一台设备上的配对二维码。',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 12),
                 TextButton(
                   onPressed: () => Navigator.of(context).pop(false),
-                  child: const Text('没有摄像头？返回手动填写'),
+                  child: const Text('没有摄像头？返回粘贴配对码'),
                 ),
               ],
             ),
