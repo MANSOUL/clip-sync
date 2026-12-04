@@ -63,14 +63,24 @@ Future<void> _initialSync(
     await sync.refreshHistory();
     sync.startServerPoll();
   }
-  // Texts shared in while the app is already running (Android).
-  shareIntent.setListener((text) {
-    unawaited(sync.shareText(text));
-  });
+  // Texts and images shared in while the app is already running
+  // (Android). Images go through shareImage (Phase 5).
+  shareIntent.setListenerWithImage(
+    (text) {
+      unawaited(sync.shareText(text));
+    },
+    (bytes) {
+      unawaited(sync.shareImage(bytes));
+    },
+  );
   await shareIntent.notifyReady();
   final initial = await shareIntent.getInitialText();
   if (initial != null && initial.isNotEmpty) {
     await sync.shareText(initial);
+  }
+  final initialImage = await shareIntent.getInitialImage();
+  if (initialImage != null && initialImage.isNotEmpty) {
+    await sync.shareImage(initialImage);
   }
 }
 

@@ -1,8 +1,120 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+// Phase 5: the clipboard image path hands raw bytes over the method
+// channel as base64. Decoding (DIB -> BMP) and encoding (PNG -> DIB)
+// happen in Dart (image_clip.dart) so they are unit-testable; the
+// native side only gets/sets clipboard bytes.
+const char kBase64Chars[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string Base64Encode(const uint8_t* data, size_t len) {
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+    if (i + 1 < len) n |= static_cast<uint32_t>(data[i + 1]) << 8;
+    if (i + 2 < len) n |= data[i + 2];
+    out.push_back(kBase64Chars[(n >> 18) & 63]);
+    out.push_back(kBase64Chars[(n >> 12) & 63]);
+    out.push_back(i + 1 < len ? kBase64Chars[(n >> 6) & 63] : '=');
+    out.push_back(i + 2 < len ? kBase64Chars[n & 63] : '=');
+  }
+  return out;
+}
+
+bool Base64Decode(const std::string& in, std::vector<uint8_t>* out) {
+  auto value = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  if (in.size() % 4 != 0) return false;
+  out->clear();
+  out->reserve(in.size() / 4 * 3);
+  for (size_t i = 0; i < in.size(); i += 4) {
+    int v[4];
+    int pad = 0;
+    for (int j = 0; j < 4; ++j) {
+      char c = in[i + j];
+      if (c == '=') {
+        v[j] = 0;
+        ++pad;
+      } else {
+        v[j] = value(c);
+        if (v[j] < 0) return false;
+      }
+    }
+    if (pad > 2) return false;
+    uint32_t n = (static_cast<uint32_t>(v[0]) << 18) |
+                 (static_cast<uint32_t>(v[1]) << 12) |
+                 (static_cast<uint32_t>(v[2]) << 6) |
+                 static_cast<uint32_t>(v[3]);
+    out->push_back(static_cast<uint8_t>((n >> 16) & 0xFF));
+    if (pad < 2) out->push_back(static_cast<uint8_t>((n >> 8) & 0xFF));
+    if (pad < 1) out->push_back(static_cast<uint8_t>(n & 0xFF));
+  }
+  return true;
+}
+
+// Read the clipboard image as CF_DIB bytes (a BMP without the file
+// header). Returns a null EncodableValue when there is no image.
+flutter::EncodableValue GetClipboardImage(HWND hwnd) {
+  flutter::EncodableValue result;
+  if (!OpenClipboard(hwnd)) return result;
+  HANDLE handle = GetClipboardData(CF_DIB);
+  if (handle) {
+    SIZE_T size = GlobalSize(handle);
+    const void* locked = GlobalLock(handle);
+    if (locked && size > 0) {
+      flutter::EncodableMap map;
+      map[flutter::EncodableValue("format")] =
+          flutter::EncodableValue("dib");
+      map[flutter::EncodableValue("data")] = flutter::EncodableValue(
+          Base64Encode(static_cast<const uint8_t*>(locked), size));
+      result = flutter::EncodableValue(map);
+    }
+    if (locked) GlobalUnlock(handle);
+  }
+  CloseClipboard();
+  return result;
+}
+
+// Write DIB bytes to the clipboard (built by Dart from PNG, see
+// image_clip.dart pngToDib). On success the system owns the handle.
+bool SetClipboardDib(HWND hwnd, const std::vector<uint8_t>& dib) {
+  if (dib.empty() || !OpenClipboard(hwnd)) return false;
+  EmptyClipboard();
+  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, dib.size());
+  if (!handle) {
+    CloseClipboard();
+    return false;
+  }
+  void* locked = GlobalLock(handle);
+  if (!locked) {
+    GlobalFree(handle);
+    CloseClipboard();
+    return false;
+  }
+  memcpy(locked, dib.data(), dib.size());
+  GlobalUnlock(handle);
+  bool ok = SetClipboardData(CF_DIB, handle) != nullptr;
+  if (!ok) GlobalFree(handle);
+  CloseClipboard();
+  return ok;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -49,6 +161,33 @@ bool FlutterWindow::OnCreate() {
             clipboard_listening_ = false;
           }
           result->Success();
+        } else if (call.method_name() == "getClipboardImage") {
+          // Phase 5: raw CF_DIB bytes (base64); Dart converts DIB to
+          // BMP and decodes it (image_clip.dart).
+          result->Success(GetClipboardImage(GetHandle()));
+        } else if (call.method_name() == "setClipboardImage") {
+          // Phase 5: Dart hands over DIB bytes (base64, converted from
+          // PNG in image_clip.dart); write them as CF_DIB.
+          bool ok = false;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args) {
+            auto data_it = args->find(flutter::EncodableValue("data"));
+            auto fmt_it = args->find(flutter::EncodableValue("format"));
+            if (data_it != args->end() && fmt_it != args->end()) {
+              const auto* data =
+                  std::get_if<std::string>(&data_it->second);
+              const auto* format =
+                  std::get_if<std::string>(&fmt_it->second);
+              if (data && format && *format == "dib") {
+                std::vector<uint8_t> dib;
+                if (Base64Decode(*data, &dib)) {
+                  ok = SetClipboardDib(GetHandle(), dib);
+                }
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(ok));
         } else {
           result->NotImplemented();
         }

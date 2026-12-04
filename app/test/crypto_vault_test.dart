@@ -121,4 +121,53 @@ void main() {
       testKey,
     );
   });
+
+  // ---- Phase 5: raw bytes (images) use the same envelope ----
+
+  test('encryptBytes/decryptBytes round-trip arbitrary bytes', () async {
+    final bytes = Uint8List.fromList(List<int>.generate(256, (i) => i));
+    final envelope = await vault.encryptBytes(testKey, bytes);
+    expect(await vault.decryptBytes(testKey, envelope), bytes);
+  });
+
+  test('encryptBytes envelope is base64(nonce 24B || bytes || tag 16B)',
+      () async {
+    final bytes = Uint8List.fromList([1, 2, 3, 4, 5]);
+    final raw = base64.decode(await vault.encryptBytes(testKey, bytes));
+    expect(raw.length, 24 + 5 + 16);
+  });
+
+  test('decryptBytes fails closed on tampering and wrong key', () async {
+    final envelope =
+        await vault.encryptBytes(testKey, Uint8List.fromList([9, 9, 9]));
+    final raw = base64.decode(envelope);
+    final tampered = Uint8List.fromList(raw)..[30] ^= 0x01;
+    await expectLater(
+      vault.decryptBytes(testKey, base64.encode(tampered)),
+      throwsA(isA<CryptoError>()),
+    );
+    await expectLater(
+      vault.decryptBytes(otherKey, envelope),
+      throwsA(isA<CryptoError>()),
+    );
+  });
+
+  test('string encrypt/decrypt agree with the byte variants', () async {
+    const text = '文字和图片同一把钥匙';
+    final envelope = await vault.encrypt(testKey, text);
+    expect(await vault.decryptBytes(testKey, envelope),
+        utf8.encode(text));
+    final envelope2 =
+        await vault.encryptBytes(testKey, utf8.encode(text));
+    expect(await vault.decrypt(testKey, envelope2), text);
+  });
+
+  test('fingerprintBytes is HMAC over the raw bytes', () {
+    final bytes = Uint8List.fromList([1, 2, 3]);
+    final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, testKey);
+    expect(CryptoVault.fingerprintBytes(testKey, bytes),
+        hmac.convert(bytes).toString());
+    expect(CryptoVault.fingerprintBytes(testKey, bytes),
+        isNot(CryptoVault.fingerprintBytes(otherKey, bytes)));
+  });
 }

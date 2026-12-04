@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'api.dart';
 import 'clipboard_listener.dart';
 import 'crypto_vault.dart';
+import 'image_clip.dart';
 import 'pairing.dart';
 import 'settings_store.dart';
 
@@ -61,6 +62,18 @@ class SyncService extends ChangeNotifier {
   Timer? _localTimer;
   int _tick = 0;
   bool _busy = false;
+
+  /// Phase 5: the clipboard-change notification sets this; the image
+  /// check runs immediately on a change, and at most once per 5s on
+  /// the timer path — reading full image bytes out of the clipboard
+  /// every 500ms would churn CPU/battery while a screenshot sits
+  /// there. Manual sync and adopt always check.
+  bool _clipboardChanged = false;
+  DateTime? _lastImageCheckAt;
+
+  /// Phase 5: after a failed image fetch (network), wait 10s before
+  /// retrying so a failing 5MB download is not retried every poll.
+  DateTime? _imageFetchCooldownUntil;
 
   /// True once a pull has succeeded this session: the server state is
   /// known, so pushing cannot clobber unseen newer content.
@@ -132,7 +145,7 @@ class SyncService extends ChangeNotifier {
         case 409:
           return '服务器已启用加密，请扫码配对获取密钥';
         case 413:
-          return '内容超 200KB，无法同步';
+          return '内容太大，无法同步';
         case 429:
           return '请求太频繁，稍后再试';
         case 400:
@@ -516,7 +529,13 @@ class SyncService extends ChangeNotifier {
   /// this device cannot read it (no key / rotated key / corrupt):
   /// the caller records the server hash and leaves the clipboard
   /// alone. Never throws, never returns partial plaintext.
+  ///
+  /// Image clips (Phase 5) go through [_readableImageClip]: only the
+  /// thumbnail is decrypted here — the full image is fetched lazily
+  /// with [_fetchImageBytes] when it actually needs to land on the
+  /// clipboard or on screen.
   Future<Clip?> _readableClip(Clip clip) async {
+    if (clip.isImage) return _readableImageClip(clip);
     if (clip.version != 2) return clip;
     final key = _masterKey;
     if (key == null) {
@@ -548,6 +567,162 @@ class SyncService extends ChangeNotifier {
       notifyListeners();
       return null;
     }
+  }
+
+  /// Decrypt an image clip's thumbnail for display (Phase 5). Returns
+  /// null when this device cannot read it (no key / rotated key /
+  /// corrupt thumb): the caller records the server hash and leaves
+  /// the clipboard alone. A missing thumb ('') is not an error — the
+  /// entry displays as a placeholder until the full image is fetched.
+  Future<Clip?> _readableImageClip(Clip clip) async {
+    final key = _masterKey;
+    if (key == null) {
+      _needsKeyPairing = true;
+      statusMessage = '这台设备还没有加密密钥，请用已配对的设备打开配对二维码扫码';
+      notifyListeners();
+      return null;
+    }
+    if (clip.kid.isNotEmpty && clip.kid != kid) {
+      statusMessage = '加密密钥已更换，请重新扫码配对';
+      notifyListeners();
+      return null;
+    }
+    if (clip.thumb.isEmpty) return clip;
+    try {
+      final thumbBytes = await _vault.decryptBytes(key, clip.thumb);
+      return clip.copyWith(thumbnail: thumbBytes);
+    } on CryptoError catch (e) {
+      statusMessage = e.message;
+      notifyListeners();
+      return null;
+    }
+  }
+
+  /// Fetch one image's full bytes (Phase 5, for the UI's full-size
+  /// viewer). Null on any failure; the UI shows "取回图片失败".
+  Future<Uint8List?> fetchImageBytes(Clip clip) => _fetchImageBytes(clip);
+
+  /// Fetch one image's full bytes from the server and decrypt them
+  /// (Phase 5). Returns null on any failure (no key / rotated key /
+  /// corrupt / network / blob gone): the caller leaves the clipboard
+  /// alone and retries on a later round. Never throws.
+  Future<Uint8List?> _fetchImageBytes(Clip clip) async {
+    final key = _masterKey;
+    if (key == null) return null;
+    if (clip.kid.isNotEmpty && clip.kid != kid) return null;
+    try {
+      final blob = await _api.getBlob(clip.hash);
+      if (blob.kid.isNotEmpty && blob.kid != kid) return null;
+      final bytes = await _vault.decryptBytes(key, blob.cipher);
+      if (bytes.length != blob.size) return null;
+      return bytes;
+    } on CryptoError catch (e) {
+      statusMessage = e.message;
+      notifyListeners();
+      return null;
+    } on ApiException catch (e) {
+      statusMessage = friendlyError(e);
+      notifyListeners();
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Outcome of trying to put a server image on the local clipboard.
+  /// `failed` means "try again later" — the caller must NOT record the
+  /// server hash, or the image would be skipped forever.
+  static const _imageAdoptWrote = 0;
+  static const _imageAdoptAlreadyThere = 1;
+  static const _imageAdoptFailed = 2;
+
+  /// Write a server image to the local clipboard (Phase 5): fetch the
+  /// full bytes, skip when the clipboard already holds this image,
+  /// otherwise write it as PNG. Returns one of the _imageAdopt*
+  /// codes above.
+  Future<int> _adoptImage(Clip clip) async {
+    final bytes = await _fetchImageBytes(clip);
+    if (bytes == null) return _imageAdoptFailed;
+    final localImage = await _readClipboardImage();
+    if (localImage != null &&
+        _fingerprintOfBytes(localImage.bytes) == clip.hash) {
+      return _imageAdoptAlreadyThere;
+    }
+    final png = ImageClip.toPng(bytes);
+    if (png == null) return _imageAdoptFailed;
+    final ok = await _listener.writeImage(png);
+    return ok ? _imageAdoptWrote : _imageAdoptFailed;
+  }
+
+  /// Dedup fingerprint of image bytes: HMAC(key, bytes) when
+  /// encryption is on, plain sha256 otherwise — the same function
+  /// both sides of the comparison must use (B1/B2).
+  String _fingerprintOfBytes(Uint8List bytes) => _masterKey == null
+      ? sha256.convert(bytes).toString()
+      : CryptoVault.fingerprintBytes(_masterKey!, bytes);
+
+  /// Read an image from the local clipboard and normalize it for sync
+  /// (Phase 5). Returns null when the clipboard holds no usable image.
+  /// The native side only hands over raw bytes + a format tag; DIB
+  /// (Windows) is converted here, everything else decodes directly.
+  Future<PreparedImage?> _readClipboardImage() async {
+    final raw = await _listener.readImage();
+    if (raw == null) return null;
+    Uint8List bytes = raw.bytes;
+    if (raw.format == 'dib') {
+      final bmp = ImageClip.dibToBmp(bytes);
+      if (bmp == null) return null;
+      bytes = bmp;
+    }
+    return ImageClip.prepare(bytes);
+  }
+
+  /// Whether the clipboard image is due for a check (Phase 5): always
+  /// right after a clipboard-change notification or a manual sync,
+  /// otherwise at most once per 5s on the timer path.
+  bool _imageCheckDue() {
+    final now = DateTime.now();
+    if (_clipboardChanged) {
+      _clipboardChanged = false;
+      _lastImageCheckAt = now;
+      return true;
+    }
+    if (_lastImageCheckAt == null ||
+        now.difference(_lastImageCheckAt!) >
+            const Duration(seconds: 5)) {
+      _lastImageCheckAt = now;
+      return true;
+    }
+    return false;
+  }
+
+  /// Push a prepared image (Phase 5): encrypt the image bytes and the
+  /// thumbnail under the master key and upload both envelopes. Images
+  /// never sync without encryption — there is no plaintext image path.
+  Future<void> _pushImage(PreparedImage image) async {
+    final key = _masterKey;
+    if (key == null) return;
+    final cipher = await _vault.encryptBytes(key, image.bytes);
+    String thumbCipher = '';
+    Uint8List? thumbBytes;
+    final thumb = ImageClip.thumbnail(image.bytes);
+    if (thumb != null) {
+      thumbCipher = await _vault.encryptBytes(key, thumb);
+      thumbBytes = thumb;
+    }
+    final clip = await _api.pushImage(
+      cipher: cipher,
+      hash: CryptoVault.fingerprintBytes(key, image.bytes),
+      kid: kid,
+      device: settings.deviceName,
+      format: image.format,
+      width: image.width,
+      height: image.height,
+      size: image.bytes.length,
+      thumb: thumbCipher,
+    );
+    _setLastHash(clip.hash);
+    currentClip = clip.copyWith(thumbnail: thumbBytes);
   }
 
   /// null = no usable text: clipboard empty, holds an image/file, or the
@@ -602,6 +777,20 @@ class SyncService extends ChangeNotifier {
           return true;
         }
       }
+      if ((local == null || local.isEmpty) && _masterKey != null) {
+        // No text on the clipboard: maybe a screenshot. Push it when
+        // it is new (Phase 5) — images never sync without encryption.
+        final image = await _readClipboardImage();
+        if (image != null &&
+            (_lastHash.isEmpty ||
+                _fingerprintOfBytes(image.bytes) != _lastHash)) {
+          await _pushImage(image);
+          status = SyncStatus.ok;
+          statusMessage = '';
+          lastSyncAt = DateTime.now();
+          return true;
+        }
+      }
       if (serverClip != null) {
         final readable = await _readableClip(serverClip);
         if (readable == null) {
@@ -612,7 +801,27 @@ class SyncService extends ChangeNotifier {
           lastSyncAt = DateTime.now();
           return true;
         }
-        if (readable.text.isNotEmpty) {
+        if (readable.isImage) {
+          // Never clobber text that is too big to sync (B1/B4):
+          // record the server state and leave the clipboard alone.
+          // A failed fetch leaves _lastHash alone so the next round
+          // retries instead of skipping the image forever.
+          final canOverwrite = !oversize &&
+              (local == null ||
+                  local.isEmpty ||
+                  _fingerprintOf(local) == _lastHash);
+          if (readable.hash != _lastHash) {
+            if (canOverwrite) {
+              final result = await _adoptImage(readable);
+              if (result != _imageAdoptFailed) {
+                _setLastHash(readable.hash);
+              }
+            } else {
+              _setLastHash(readable.hash);
+            }
+          }
+          currentClip = readable;
+        } else if (readable.text.isNotEmpty) {
           // Write only when we actually hold text — never over an image,
           // and never over text too big to sync (B1/B4).
           if (readable.hash != _lastHash && local != null && !oversize) {
@@ -677,6 +886,7 @@ class SyncService extends ChangeNotifier {
     statusMessage = '同步中…';
     notifyListeners();
     try {
+      _clipboardChanged = true; // manual sync always checks images
       if (!_serverKnown) {
         if (!await _adoptLocked()) return;
       }
@@ -760,17 +970,25 @@ class SyncService extends ChangeNotifier {
       return false;
     }
     final local = await _readClipboard();
-    if (local == null ||
-        local.isEmpty ||
-        _fingerprintOf(local) == _lastHash) {
+    if (local != null && local.isNotEmpty) {
+      if (_fingerprintOf(local) == _lastHash) return false;
+      if (local.length > maxTextChars) {
+        statusMessage = '内容超 200KB，无法同步';
+        notifyListeners();
+        return true;
+      }
+      await _pushText(local);
       return false;
     }
-    if (local.length > maxTextChars) {
-      statusMessage = '内容超 200KB，无法同步';
-      notifyListeners();
-      return true;
-    }
-    await _pushText(local);
+    if (local != null) return false; // '' = genuinely empty text
+    // No text on the clipboard: maybe an image (Phase 5). Throttled
+    // on the timer path (see _imageCheckDue) so a screenshot sitting
+    // on the clipboard does not trigger a full native read every 500ms.
+    if (_masterKey == null || !_imageCheckDue()) return false;
+    final image = await _readClipboardImage();
+    if (image == null) return false;
+    if (_fingerprintOfBytes(image.bytes) == _lastHash) return false;
+    await _pushImage(image);
     return false;
   }
 
@@ -787,6 +1005,10 @@ class SyncService extends ChangeNotifier {
       _setLastHash(clip.hash);
       return;
     }
+    if (readable.isImage) {
+      await _pollImage(readable);
+      return;
+    }
     if (readable.text.isEmpty) return;
     // Don't clobber a non-text clipboard (image/file) or text too big
     // to sync: record the server state but leave the clipboard alone.
@@ -799,6 +1021,36 @@ class SyncService extends ChangeNotifier {
     await _writeClipboard(readable.text);
     _setLastHash(readable.hash);
     currentClip = readable;
+  }
+
+  /// Inbound image (Phase 5): the thumbnail is already on [clip]
+  /// (decrypted by [_readableClip]); fetch the full bytes and put
+  /// them on the clipboard. Never clobbers unsynced local text — in
+  /// that case the server state is recorded and the image waits in
+  /// history for a manual restore. A failed fetch leaves the hash
+  /// alone (with a 10s cooldown) so the next poll retries.
+  Future<void> _pollImage(Clip clip) async {
+    currentClip = clip;
+    final local = await _readClipboard();
+    if (local != null &&
+        local.isNotEmpty &&
+        _fingerprintOf(local) != _lastHash) {
+      _setLastHash(clip.hash);
+      return;
+    }
+    if (_imageFetchCooldownUntil != null &&
+        DateTime.now().isBefore(_imageFetchCooldownUntil!)) {
+      return;
+    }
+    final result = await _adoptImage(clip);
+    if (result == _imageAdoptWrote ||
+        result == _imageAdoptAlreadyThere) {
+      _setLastHash(clip.hash);
+      _imageFetchCooldownUntil = null;
+    } else {
+      _imageFetchCooldownUntil =
+          DateTime.now().add(const Duration(seconds: 10));
+    }
   }
 
   Future<void> _tickOnce() async {
@@ -839,6 +1091,7 @@ class SyncService extends ChangeNotifier {
   }
 
   void _onClipboardChanged() {
+    _clipboardChanged = true;
     unawaited(_tickOnce());
   }
 
@@ -1000,6 +1253,9 @@ class SyncService extends ChangeNotifier {
     _consecutiveFailures = 0;
     _authInvalid = false;
     _pausedUntil = null;
+    _clipboardChanged = false;
+    _lastImageCheckAt = null;
+    _imageFetchCooldownUntil = null;
     _tick = 0;
     status = SyncStatus.idle;
     statusMessage = '';
@@ -1010,6 +1266,7 @@ class SyncService extends ChangeNotifier {
   /// Put a history clip back on the clipboard and push it once (B7/I8).
   /// Returns null on success, or a plain-language message to show.
   Future<String?> restoreFromHistory(Clip clip) async {
+    if (clip.isImage) return restoreImageFromHistory(clip);
     if (!settings.isConfigured) return '请先配置服务器地址和 token';
     try {
       await _writeClipboard(clip.text);
@@ -1047,6 +1304,44 @@ class SyncService extends ChangeNotifier {
     return null;
   }
 
+  /// Put a history image back on the clipboard and push it once
+  /// (Phase 5, the image twin of [restoreFromHistory]). The bytes
+  /// come from the server blob (already in prepared form), so no
+  /// re-compression happens. Returns null on success.
+  Future<String?> restoreImageFromHistory(Clip clip) async {
+    if (!settings.isConfigured) return '请先配置服务器地址和 token';
+    final bytes = await _fetchImageBytes(clip);
+    if (bytes == null) return '取回图片失败，请稍后重试';
+    final png = ImageClip.toPng(bytes);
+    if (png == null) return '图片损坏，无法恢复';
+    final ok = await _listener.writeImage(png);
+    if (!ok) return '写入剪切板失败，剪切板可能被其他程序占用';
+    currentClip = clip;
+    notifyListeners();
+    if (!_serverKnown && _lastHash.isEmpty) {
+      // State unknown; the next sync round retries the push.
+      return null;
+    }
+    try {
+      await _pushImage(PreparedImage(
+        bytes: bytes,
+        format: clip.format,
+        width: clip.width,
+        height: clip.height,
+      ));
+      status = SyncStatus.ok;
+      statusMessage = '已恢复历史图片';
+      lastSyncAt = DateTime.now();
+    } catch (e) {
+      // Clipboard already holds the image; the hash was deliberately
+      // NOT updated, so the next tick retries the push.
+      _recordFailure(e);
+      return '已复制到剪切板，但同步到服务器失败';
+    }
+    notifyListeners();
+    return null;
+  }
+
   /// Text shared in from another app (Android share / process-text).
   /// It becomes the clipboard content, then syncs like a normal copy.
   Future<void> shareText(String text) async {
@@ -1070,6 +1365,44 @@ class SyncService extends ChangeNotifier {
       await _pushIfChanged();
       status = SyncStatus.ok;
       statusMessage = '已同步分享的内容';
+      lastSyncAt = DateTime.now();
+    } catch (e) {
+      _recordFailure(e);
+    }
+    notifyListeners();
+  }
+
+  /// Image shared in from another app (Android share menu, Phase 5).
+  /// It becomes the clipboard content, then syncs like a normal copy.
+  Future<void> shareImage(Uint8List bytes) async {
+    if (!settings.isConfigured) return;
+    final prepared = ImageClip.prepare(bytes);
+    if (prepared == null) {
+      statusMessage = '这张图片无法同步（格式不支持或太大）';
+      notifyListeners();
+      return;
+    }
+    if (!_serverKnown) {
+      await adoptServerState();
+    }
+    if (_masterKey == null) {
+      statusMessage = '还没有加密密钥，请先扫码配对';
+      notifyListeners();
+      return;
+    }
+    final png = ImageClip.toPng(prepared.bytes);
+    if (png != null) {
+      final ok = await _listener.writeImage(png);
+      if (!ok) {
+        statusMessage = '写入剪切板失败，剪切板可能被其他程序占用';
+        notifyListeners();
+        return;
+      }
+    }
+    try {
+      await _pushImage(prepared);
+      status = SyncStatus.ok;
+      statusMessage = '已同步分享的图片';
       lastSyncAt = DateTime.now();
     } catch (e) {
       _recordFailure(e);

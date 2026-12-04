@@ -1,5 +1,8 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../api.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
 import 'settings_screen.dart';
@@ -30,6 +33,102 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _onSyncChanged() {
     if (mounted) setState(() {});
+  }
+
+  /// Current-clip card body: text as before, images as a thumbnail +
+  /// label (tap the card to view full size).
+  Widget _currentClipBody(Clip clip) {
+    if (!clip.isImage) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            clip.text,
+            maxLines: 5,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '来自 ${clip.device} · ${clip.ts}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (clip.thumbnail != null)
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.memory(clip.thumbnail!, fit: BoxFit.cover),
+          )
+        else
+          const Row(
+            children: [
+              Icon(Icons.image),
+              SizedBox(width: 8),
+              Text('图片（无缩略图，点开查看大图）'),
+            ],
+          ),
+        const SizedBox(height: 8),
+        Text('图片 · ${clip.imageLabel}'),
+        const SizedBox(height: 8),
+        Text(
+          '来自 ${clip.device} · ${clip.ts}',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+  }
+
+  /// Full-size image viewer (Phase 5): fetches the blob, shows it
+  /// zoomable, offers "复制到剪切板" (restore through the service so
+  /// the sync state stays consistent).
+  Future<void> _showImage(Clip clip) async {
+    if (!mounted) return;
+    final future = widget.sync.fetchImageBytes(clip);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('图片 · ${clip.imageLabel}'),
+        content: FutureBuilder<Uint8List?>(
+          future: future,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const SizedBox(
+                height: 200,
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
+            final bytes = snapshot.data;
+            if (bytes == null) {
+              return const Text('取回图片失败，请稍后重试');
+            }
+            return InteractiveViewer(child: Image.memory(bytes));
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              final err =
+                  await widget.sync.restoreImageFromHistory(clip);
+              if (context.mounted) {
+                Navigator.of(context).pop();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(err ?? '已恢复到剪切板')),
+                );
+              }
+            },
+            child: const Text('复制到剪切板'),
+          ),
+        ],
+      ),
+    );
   }
 
   String _statusText(SyncService sync) {
@@ -161,22 +260,13 @@ class _HomeScreenState extends State<HomeScreen> {
                   style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 8),
               Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        sync.currentClip!.text,
-                        maxLines: 5,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '来自 ${sync.currentClip!.device} · ${sync.currentClip!.ts}',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ],
+                child: InkWell(
+                  onTap: sync.currentClip!.isImage
+                      ? () => _showImage(sync.currentClip!)
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: _currentClipBody(sync.currentClip!),
                   ),
                 ),
               ),
@@ -201,13 +291,34 @@ class _HomeScreenState extends State<HomeScreen> {
               ...sync.history.map(
                 (clip) => Card(
                   child: ListTile(
-                    title: Text(
-                      clip.text,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text('${clip.device} · ${clip.ts}'),
+                    leading: clip.isImage
+                        ? (clip.thumbnail != null
+                            ? ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: Image.memory(
+                                  clip.thumbnail!,
+                                  width: 56,
+                                  height: 56,
+                                  fit: BoxFit.cover,
+                                ),
+                              )
+                            : const Icon(Icons.image))
+                        : null,
+                    title: clip.isImage
+                        ? const Text('图片')
+                        : Text(
+                            clip.text,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                    subtitle: Text(clip.isImage
+                        ? '${clip.imageLabel} · ${clip.device} · ${clip.ts}'
+                        : '${clip.device} · ${clip.ts}'),
                     onTap: () async {
+                      if (clip.isImage) {
+                        await _showImage(clip);
+                        return;
+                      }
                       // Restore through the service (B7/I8): writes the
                       // clipboard, updates the sync state and pushes once,
                       // so the next poll can't silently undo the tap.

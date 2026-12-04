@@ -52,17 +52,26 @@ class CryptoVault {
   /// the server alongside the ciphertext. Without the key it cannot
   /// be computed or dictionary-attacked, unlike a plain sha256 of the
   /// text (short content like verification codes would be guessable).
-  static String fingerprint(Uint8List key, String plaintext) {
+  static String fingerprint(Uint8List key, String plaintext) =>
+      fingerprintBytes(key, utf8.encode(plaintext));
+
+  /// Same fingerprint over raw bytes (Phase 5: images are fingerprinted
+  /// over the compressed image bytes, not over text).
+  static String fingerprintBytes(Uint8List key, List<int> bytes) {
     final hmac = crypto_pkg.Hmac(crypto_pkg.sha256, key);
-    return hmac.convert(utf8.encode(plaintext)).toString();
+    return hmac.convert(bytes).toString();
   }
 
   /// Encrypt; returns the base64 envelope.
-  Future<String> encrypt(Uint8List key, String plaintext) async {
+  Future<String> encrypt(Uint8List key, String plaintext) async =>
+      encryptBytes(key, utf8.encode(plaintext));
+
+  /// Encrypt raw bytes (Phase 5: images); returns the base64 envelope.
+  Future<String> encryptBytes(Uint8List key, List<int> bytes) async {
     final secretKey = SecretKeyData(key);
     final nonce = _algorithm.newNonce();
     final box = await _algorithm.encrypt(
-      utf8.encode(plaintext),
+      bytes,
       secretKey: secretKey,
       nonce: nonce,
     );
@@ -71,7 +80,11 @@ class CryptoVault {
 
   /// Decrypt; throws [CryptoError] with a plain message on bad input,
   /// wrong key, or any tampering. Never returns partial plaintext.
-  Future<String> decrypt(Uint8List key, String envelope) async {
+  Future<String> decrypt(Uint8List key, String envelope) async =>
+      utf8.decode(await decryptBytes(key, envelope));
+
+  /// Decrypt to raw bytes (Phase 5: images). Same fail-closed rules.
+  Future<Uint8List> decryptBytes(Uint8List key, String envelope) async {
     List<int> raw;
     try {
       raw = base64.decode(envelope);
@@ -91,7 +104,7 @@ class CryptoVault {
         macLength: macBytes,
       );
       final plain = await _algorithm.decrypt(box, secretKey: secretKey);
-      return utf8.decode(plain);
+      return Uint8List.fromList(plain);
     } on SecretBoxAuthenticationError {
       throw const CryptoError('内容被篡改或密钥不对，无法解密');
     } catch (_) {

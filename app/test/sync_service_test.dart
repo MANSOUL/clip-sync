@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'package:clip_sync/api.dart';
 import 'package:clip_sync/clipboard_listener.dart';
 import 'package:clip_sync/crypto_vault.dart';
+import 'package:clip_sync/image_clip.dart';
 import 'package:clip_sync/pairing.dart';
 import 'package:clip_sync/settings_store.dart';
 import 'package:clip_sync/sync_service.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// In-memory fake of the server (subset of ../server.py behaviour).
@@ -206,6 +208,88 @@ class FakeClipApi extends ClipApi {
     if (deleteError != null) throw deleteError!;
     deletedAccounts.add(name);
   }
+
+  // ---- Phase 5 image sync ----
+
+  final List<Map<String, dynamic>> pushedImages = [];
+  ApiException? pushImageError;
+  ApiException? getBlobError;
+  final Map<String, String> serverBlobs = {}; // hash -> cipher
+
+  @override
+  Future<Clip> pushImage({
+    required String cipher,
+    required String hash,
+    required String kid,
+    required String device,
+    required String format,
+    required int width,
+    required int height,
+    required int size,
+    String thumb = '',
+  }) async {
+    if (pushImageError != null) throw pushImageError!;
+    pushedImages.add({
+      'cipher': cipher,
+      'hash': hash,
+      'kid': kid,
+      'device': device,
+      'format': format,
+      'width': width,
+      'height': height,
+      'size': size,
+      'thumb': thumb,
+    });
+    serverBlobs[hash] = cipher;
+    final clip = Clip(
+      id: 'img-${pushedImages.length}',
+      hash: hash,
+      text: '',
+      device: device,
+      ts: '2026-12-04T00:00:00+00:00',
+      changed: true,
+      cipher: '',
+      kid: kid,
+      version: 2,
+      kind: 'image',
+      format: format,
+      width: width,
+      height: height,
+      size: size,
+      thumb: thumb,
+    );
+    serverClip = clip;
+    serverHistory = [
+      clip,
+      ...serverHistory.where((c) => c.hash != clip.hash),
+    ];
+    return clip;
+  }
+
+  @override
+  Future<ImageBlob> getBlob(String hash) async {
+    if (getBlobError != null) throw getBlobError!;
+    final cipher = serverBlobs[hash];
+    if (cipher == null) throw ApiException(404, '{"error": "not found"}');
+    final entry = serverHistory.firstWhere(
+      (c) => c.hash == hash,
+      orElse: () => serverClip!,
+    );
+    return ImageBlob(
+      hash: hash,
+      cipher: cipher,
+      kid: entry.kid,
+      format: entry.format,
+      width: entry.width,
+      height: entry.height,
+      size: entry.size,
+    );
+  }
+
+  @override
+  Future<List<Clip>> images({int limit = 20}) async {
+    return serverHistory.where((c) => c.isImage).take(limit).toList();
+  }
 }
 
 /// Fake system clipboard behind the platform channel.
@@ -240,12 +324,39 @@ void main() {
   late FakeClipboard clipboard;
   final secureValues = <String, String?>{};
 
+  /// Phase 5: bytes the native clipboard-image channel hands over
+  /// (null = no image on the clipboard), images written back through
+  /// it, and a switch to make writes fail.
+  Uint8List? fakeImageBytes;
+  bool failImageWrite = false;
+  final List<Uint8List> writtenImages = [];
+
   setUp(() {
     api = FakeClipApi();
     clipboard = FakeClipboard();
     secureValues.clear();
+    fakeImageBytes = null;
+    failImageWrite = false;
+    writtenImages.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(SystemChannels.platform, clipboard.handle);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('clip_sync/clipboard'),
+            (MethodCall call) async {
+      if (call.method == 'getClipboardImage') {
+        final bytes = fakeImageBytes;
+        if (bytes == null) return null;
+        return {'format': 'png', 'data': base64.encode(bytes)};
+      }
+      if (call.method == 'setClipboardImage') {
+        if (failImageWrite) return false;
+        final args = call.arguments as Map;
+        writtenImages.add(base64.decode(args['data'] as String));
+        return true;
+      }
+      return null;
+    });
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
             const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
@@ -277,6 +388,9 @@ void main() {
   tearDown(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(SystemChannels.platform, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('clip_sync/clipboard'), null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
             const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'), null);
@@ -513,8 +627,10 @@ void main() {
   test('friendlyError maps status codes to plain language (B8)', () {
     expect(SyncService.friendlyError(ApiException(401, 'x')),
         'token 无效，请检查设置');
+    // 413 covers both channels now: text over 200KB and images over
+    // 5MB, so the message stays generic (Phase 5).
     expect(SyncService.friendlyError(ApiException(413, 'x')),
-        '内容超 200KB，无法同步');
+        '内容太大，无法同步');
     expect(SyncService.friendlyError(ApiException(429, 'x')),
         '请求太频繁，稍后再试');
   });
@@ -1073,6 +1189,168 @@ void main() {
       expect(s.token, 'test-token');
       expect(api.issuedDevices, isEmpty);
       expect(clipboard.written, ['paired content']);
+    });
+  });
+
+  group('Phase 5 image sync', () {
+    /// A small test image (PNG, no alpha) for the clipboard mock.
+    Uint8List testImagePng({int width = 120, int height = 80}) {
+      final image = img.Image(width: width, height: height);
+      img.fill(image, color: img.ColorRgb8(10, 200, 90));
+      return img.encodePng(image);
+    }
+
+    /// Seed the fake server with a v2 image encrypted under [key].
+    Future<Clip> seedV2Image(Uint8List imageBytes, Uint8List key) async {
+      final vault = CryptoVault();
+      final prepared = ImageClip.prepare(imageBytes)!;
+      final cipher = await vault.encryptBytes(key, prepared.bytes);
+      final thumb = ImageClip.thumbnail(prepared.bytes)!;
+      final thumbCipher = await vault.encryptBytes(key, thumb);
+      return api.pushImage(
+        cipher: cipher,
+        hash: CryptoVault.fingerprintBytes(key, prepared.bytes),
+        kid: CryptoVault.kidOf(key),
+        device: 'other',
+        format: prepared.format,
+        width: prepared.width,
+        height: prepared.height,
+        size: prepared.bytes.length,
+        thumb: thumbCipher,
+      );
+    }
+
+    test('adopt pushes a new local image when the clipboard holds no text',
+        () async {
+      final key = testKey();
+      fakeImageBytes = testImagePng();
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedImages, hasLength(1));
+      expect(api.pushedTexts, isEmpty);
+      final pushed = api.pushedImages.first;
+      expect(pushed['format'], 'jpeg');
+      expect(pushed['width'], 120);
+      expect(pushed['height'], 80);
+      // The ciphertext decrypts to the prepared image bytes.
+      final decrypted = await CryptoVault()
+          .decryptBytes(key, pushed['cipher'] as String);
+      expect(decrypted.length, pushed['size']);
+      expect(img.decodeImage(decrypted)!.width, 120);
+      expect(CryptoVault.fingerprintBytes(key, decrypted),
+          pushed['hash']);
+      expect(sync.lastHash, pushed['hash']);
+      expect(sync.currentClip?.isImage, isTrue);
+      expect(sync.currentClip?.thumbnail, isNotNull);
+      expect(clipboard.written, isEmpty);
+      expect(writtenImages, isEmpty);
+    });
+
+    test('text on the clipboard wins over an image', () async {
+      final key = testKey();
+      clipboard.text = 'some text';
+      fakeImageBytes = testImagePng();
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedV2, hasLength(1));
+      expect(api.pushedImages, isEmpty);
+      expect(sync.currentClip?.text, 'some text');
+    });
+
+    test('adopt pulls a server image onto the clipboard', () async {
+      final key = testKey();
+      await seedV2Image(testImagePng(), key);
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(writtenImages, hasLength(1));
+      expect(img.decodeImage(writtenImages.first)!.width, 120);
+      expect(sync.currentClip?.isImage, isTrue);
+      expect(sync.currentClip?.thumbnail, isNotNull);
+      expect(sync.lastHash, api.serverClip?.hash);
+    });
+
+    test('a corrupt image thumbnail fails closed and leaves the clipboard alone',
+        () async {
+      final key = testKey();
+      api.serverClip = Clip(
+        id: 'bad',
+        hash: 'a' * 64,
+        text: '',
+        device: 'other',
+        ts: '2026-12-04T00:00:00+00:00',
+        changed: true,
+        kid: CryptoVault.kidOf(key),
+        version: 2,
+        kind: 'image',
+        format: 'png',
+        width: 10,
+        height: 10,
+        size: 100,
+        thumb: 'not-valid-base64!!!',
+      );
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(writtenImages, isEmpty);
+      expect(sync.lastHash, 'a' * 64);
+      expect(sync.currentClip, isNull);
+    });
+
+    test('a missing blob is retried later, never skipped', () async {
+      final key = testKey();
+      await seedV2Image(testImagePng(), key);
+      api.getBlobError = ApiException(404, '{"error": "not found"}');
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(writtenImages, isEmpty);
+      // The hash is deliberately NOT recorded: the next round retries
+      // the fetch instead of skipping the image forever.
+      expect(sync.lastHash, isEmpty);
+      expect(sync.currentClip?.isImage, isTrue);
+    });
+
+    test('restoreImageFromHistory writes the image and pushes it once',
+        () async {
+      final key = testKey();
+      final clip = await seedV2Image(testImagePng(), key);
+      final sync = SyncService(
+          settingsWithKey(key, lastHash: 'prior-hash'), api: api);
+      api.pushedImages.clear();
+      writtenImages.clear();
+      final err = await sync.restoreImageFromHistory(clip);
+      expect(err, isNull);
+      expect(writtenImages, hasLength(1));
+      expect(img.decodeImage(writtenImages.first)!.width, 120);
+      expect(api.pushedImages, hasLength(1));
+      expect(sync.currentClip?.hash, clip.hash);
+    });
+
+    test('shareImage syncs a shared image', () async {
+      final key = testKey();
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.shareImage(testImagePng());
+      expect(api.pushedImages, hasLength(1));
+      expect(writtenImages, hasLength(1));
+      expect(sync.statusMessage, '已同步分享的图片');
+    });
+
+    test('garbage bytes on the clipboard are not pushed as an image',
+        () async {
+      final key = testKey();
+      fakeImageBytes = Uint8List.fromList([1, 2, 3, 4]);
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedImages, isEmpty);
+      expect(api.pushedV2, isEmpty);
+    });
+
+    test('refreshHistory decrypts image thumbnails', () async {
+      final key = testKey();
+      await seedV2Image(testImagePng(), key);
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.refreshHistory();
+      expect(sync.history, hasLength(1));
+      expect(sync.history.first.isImage, isTrue);
+      expect(sync.history.first.thumbnail, isNotNull);
     });
   });
 }

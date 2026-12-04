@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
+
+import 'image_clip.dart';
 
 /// Native clipboard-change notifications on desktop (I10).
 ///
@@ -13,6 +17,11 @@ import 'package:flutter/services.dart';
 /// Returns false from [start] when the platform has no implementation
 /// (mobile, or a runner too old to have the channel) — the caller then
 /// falls back to the 500ms timer poll.
+///
+/// Phase 5: the same channel also carries images. The native side only
+/// hands over raw bytes + a format tag — decoding, resizing and
+/// re-encoding all happen in Dart (see image_clip.dart), so the image
+/// path is unit-testable without a device.
 class ClipboardListener {
   static const _channel = MethodChannel('clip_sync/clipboard');
 
@@ -44,6 +53,55 @@ class ClipboardListener {
       await _channel.invokeMethod<void>('stopListening');
     } catch (_) {
       // Runner gone or never had the channel; nothing to clean up.
+    }
+  }
+
+  /// Read an image from the clipboard (Phase 5). Returns null when
+  /// the clipboard holds no image or the platform has no image
+  /// implementation — null is "no image", never an error.
+  ///
+  /// The format tag tells Dart how to decode the bytes: 'png' /
+  /// 'jpeg' / 'tiff' are passed straight to the image decoder,
+  /// 'dib' is Windows CF_DIB (a BMP without its file header, see
+  /// [ImageClip.dibToBmp]).
+  Future<({String format, Uint8List bytes})?> readImage() async {
+    try {
+      final result = await _channel
+          .invokeMapMethod<String, dynamic>('getClipboardImage');
+      if (result == null) return null;
+      final data = result['data'] as String?;
+      final format = result['format'] as String?;
+      if (data == null || data.isEmpty || format == null) return null;
+      return (format: format, bytes: base64.decode(data));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Write a PNG image to the clipboard (Phase 5, restoring an image
+  /// from history). Returns false when the platform cannot do it —
+  /// the caller reports "写入剪切板失败" and leaves state alone.
+  ///
+  /// Windows takes DIB, not PNG: the bytes are converted here
+  /// ([ImageClip.pngToDib]) and the native side only does the
+  /// clipboard set. Every other platform takes PNG as-is.
+  Future<bool> writeImage(Uint8List pngBytes) async {
+    try {
+      var format = 'png';
+      var bytes = pngBytes;
+      if (Platform.isWindows) {
+        final dib = ImageClip.pngToDib(pngBytes);
+        if (dib == null) return false;
+        format = 'dib';
+        bytes = dib;
+      }
+      final ok = await _channel.invokeMethod<bool>(
+        'setClipboardImage',
+        {'format': format, 'data': base64.encode(bytes)},
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
     }
   }
 }

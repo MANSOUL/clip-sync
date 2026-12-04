@@ -4,6 +4,8 @@
 鉴权、推拉往返、去重、since 轮询、历史、非法输入、空态，
 以及多用户：token 隔离、自动发 token、限速、人数上限、主人数据迁移。
 """
+import base64
+import hashlib
 import json
 import os
 import sys
@@ -737,3 +739,340 @@ class TestPrivacyPhase3(unittest.TestCase):
             self.assertEqual(body["user_id"], "owner")
         finally:
             srv.MANAGER = old
+
+
+class TestImageSync(unittest.TestCase):
+    """阶段 5 图片同步：v2 密文图片上传、blob 独立存储、缩略图引用、
+    图片单独计数（最近 20 张）、30 天过期、清空/注销删 blob、
+    图片单独限速。
+
+    独立服务器 + 独立数据目录；类内共享一个 manager（限速放宽，
+    限速本身由单独的测试用小额度 manager 覆盖）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="clip-sync-test-img-")
+        srv.MANAGER = srv.StoreManager(
+            Path(tmp), owner_token="test-token",
+            rate_limit=100, mutation_rate_limit=1000,
+            image_rate_limit=1000)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever,
+                         daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def req(self, method, path, body=None, token="test-token"):
+        return _req(self.port, method, path, body, token)
+
+    def _request_token(self, name="图片用户", device="mac"):
+        code, body = self.req("POST", "/request-token",
+                              {"name": name, "device": device}, token=None)
+        self.assertEqual(code, 201, body)
+        return body
+
+    def _image(self, n, fmt="png", kid="abcd1234abcd1234",
+               with_thumb=True):
+        """造一条假图片密文：信封 = base64(24 字节 nonce‖图片字节‖
+        16 字节 tag)，服务端不解密，所以内容用固定模式代替；hash
+        是图片字节的 sha256（格式与客户端 HMAC 指纹相同，都是
+        64 位 hex，服务端只当它是不透明的去重键）。"""
+        raw = b"FAKEIMG-%d-" % n + bytes(range(256)) * 4
+        env = b"\x00" * 24 + raw + b"\x00" * 16
+        payload = {
+            "v": 2,
+            "cipher": base64.b64encode(env).decode(),
+            "hash": hashlib.sha256(raw).hexdigest(),
+            "kid": kid,
+            "device": "mac",
+            "format": fmt,
+            "width": 800, "height": 600, "size": len(raw),
+        }
+        if with_thumb:
+            tenv = b"\x00" * 24 + b"THUMB%d" % n + b"\x00" * 16
+            payload["thumb"] = base64.b64encode(tenv).decode()
+        return payload, raw
+
+    def _push_image(self, token, n, **kw):
+        payload, raw = self._image(n, **kw)
+        code, body = self.req("POST", "/clip/image", payload, token=token)
+        self.assertEqual(code, 200, body)
+        return body, payload, raw
+
+    def _blob_path(self, user_id, fingerprint):
+        return (srv.MANAGER.dir / "users" / user_id / "blobs"
+                / fingerprint)
+
+    def test_image_roundtrip_stores_ciphertext_only(self):
+        grant = self._request_token("图片往返")
+        tok = grant["token"]
+        body, payload, raw = self._push_image(tok, 1)
+        self.assertEqual(body["kind"], "image")
+        self.assertEqual(body["format"], "png")
+        self.assertEqual(body["width"], 800)
+        self.assertEqual(body["size"], len(raw))
+        self.assertEqual(body["hash"], payload["hash"])
+        self.assertTrue(body["changed"])
+        # 历史条目与当前条目里都没有完整密文，只有引用与缩略图。
+        self.assertNotIn("cipher", body)
+        self.assertEqual(body["thumb"], payload["thumb"])
+        code, clip = self.req("GET", "/clip", token=tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(clip["kind"], "image")
+        self.assertNotIn("cipher", clip)
+        self.assertNotIn("text", clip)
+        code, hist = self.req("GET", "/history?limit=20", token=tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(hist["clips"]), 1)
+        self.assertNotIn("cipher", hist["clips"][0])
+        # 任何一处响应里都不能出现图片原始字节。
+        for dumped in (json.dumps(clip), json.dumps(hist),
+                       json.dumps(body)):
+            self.assertNotIn(raw.decode("latin1"), dumped)
+        # blob 文件在磁盘上，内容就是推上去的密文。
+        blob = self._blob_path(grant["user_id"], payload["hash"])
+        self.assertTrue(blob.exists())
+        self.assertEqual(blob.read_text(encoding="utf-8"),
+                         payload["cipher"])
+        # GET /blob 取回的密文一字不差。
+        code, got = self.req("GET", "/blob/" + payload["hash"], token=tok)
+        self.assertEqual(code, 200, got)
+        self.assertEqual(got["cipher"], payload["cipher"])
+        self.assertEqual(got["format"], "png")
+        self.assertEqual(got["size"], len(raw))
+
+    def test_image_dedupes_by_fingerprint(self):
+        grant = self._request_token("图片去重")
+        tok = grant["token"]
+        body1, payload, _ = self._push_image(tok, 2)
+        body2, _, _ = self._push_image(tok, 2)
+        self.assertFalse(body2["changed"])
+        self.assertEqual(body2["hash"], body1["hash"])
+        _, hist = self.req("GET", "/history?limit=20", token=tok)
+        self.assertEqual(len(hist["clips"]), 1)
+        blobs = list((srv.MANAGER.dir / "users" / grant["user_id"]
+                      / "blobs").iterdir())
+        self.assertEqual(len(blobs), 1)
+
+    def test_image_rejects_bad_input(self):
+        grant = self._request_token("图片非法输入")
+        tok = grant["token"]
+        payload, _ = self._image(3)
+        # 格式不在白名单。
+        bad = dict(payload, format="gif")
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        # hash 不是 64 位 hex。
+        bad = dict(payload, hash="xyz")
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        # kid 为空。
+        bad = dict(payload, kid="")
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        # 尺寸与信封长度对不上（size 谎报）。
+        bad = dict(payload, size=payload["size"] + 1)
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        # 尺寸超 5MB。
+        bad = dict(payload, size=srv.MAX_IMAGE_BYTES + 1)
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        # 密文超 7MB。
+        bad = dict(payload, cipher="A" * (srv.MAX_IMAGE_CIPHER + 4))
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 413)
+        # 缩略图超限。
+        bad = dict(payload, thumb="A" * (srv.MAX_THUMB_CIPHER + 4))
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 413)
+        # 宽高缺失 / 布尔值（JSON true 是 int 的子类，必须拒）。
+        bad = dict(payload)
+        del bad["width"]
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        bad = dict(payload, width=True)
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+        # 不鉴权 401；v 字段不对 400。
+        self.assertEqual(
+            self.req("POST", "/clip/image", payload, token=None)[0], 401)
+        bad = dict(payload, v=3)
+        self.assertEqual(
+            self.req("POST", "/clip/image", bad, token=tok)[0], 400)
+
+    def test_mixed_history_and_images_endpoint(self):
+        grant = self._request_token("图文混排")
+        tok = grant["token"]
+        self.req("POST", "/clip", {"text": "先来一行字"}, token=tok)
+        self._push_image(tok, 4)
+        self.req("POST", "/clip", {"text": "再来一行字"}, token=tok)
+        _, hist = self.req("GET", "/history?limit=20", token=tok)
+        self.assertEqual(len(hist["clips"]), 3)
+        kinds = [c.get("kind", "text") for c in hist["clips"]]
+        self.assertEqual(kinds, ["text", "image", "text"])
+        # /images 只返回图片条目。
+        _, imgs = self.req("GET", "/images?limit=20", token=tok)
+        self.assertEqual(len(imgs["clips"]), 1)
+        self.assertEqual(imgs["clips"][0]["kind"], "image")
+        # 当前条目是最后那行字；再推一张图，当前就变成图片。
+        _, clip = self.req("GET", "/clip", token=tok)
+        self.assertEqual(clip.get("kind", "text"), "text")
+        self._push_image(tok, 5)
+        _, clip = self.req("GET", "/clip", token=tok)
+        self.assertEqual(clip["kind"], "image")
+
+    def test_image_cap_keeps_latest_20_and_deletes_blobs(self):
+        grant = self._request_token("图片上限")
+        tok = grant["token"]
+        uid = grant["user_id"]
+        first_hash = None
+        for n in range(21):
+            _, payload, _ = self._push_image(tok, 100 + n)
+            if n == 0:
+                first_hash = payload["hash"]
+        _, imgs = self.req("GET", "/images?limit=20", token=tok)
+        self.assertEqual(len(imgs["clips"]), 20)
+        hashes = {c["hash"] for c in imgs["clips"]}
+        self.assertNotIn(first_hash, hashes)
+        # 最旧那张的 blob 文件已从磁盘删掉，最新的还在。
+        self.assertFalse(self._blob_path(uid, first_hash).exists())
+        _, last = self.req("GET", "/images?limit=1", token=tok)
+        self.assertTrue(
+            self._blob_path(uid, last["clips"][0]["hash"]).exists())
+        # 文字历史不受图片上限影响。
+        self.req("POST", "/clip", {"text": "上限之后的字"}, token=tok)
+        _, hist = self.req("GET", "/history?limit=100", token=tok)
+        self.assertIn("上限之后的字",
+                      [c.get("text") for c in hist["clips"]])
+
+    def test_image_expiry_purges_blob(self):
+        from datetime import datetime, timedelta, timezone
+        tmp = Path(tempfile.mkdtemp(prefix="clip-sync-test-imgttl-"))
+        old_ts = (datetime.now(timezone.utc)
+                  - timedelta(days=40)).isoformat(timespec="seconds")
+        payload, raw = self._image(6)
+        entry = {"id": "img-old", "hash": payload["hash"],
+                 "kind": "image", "format": "png", "width": 800,
+                 "height": 600, "size": len(raw),
+                 "thumb": payload["thumb"], "kid": payload["kid"],
+                 "v": 2, "device": "mac", "ts": old_ts}
+        (tmp / "history.jsonl").write_text(
+            json.dumps(entry, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        (tmp / "current.json").write_text(
+            json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+        blobs = tmp / "blobs"
+        blobs.mkdir(parents=True, exist_ok=True)
+        (blobs / payload["hash"]).write_text(
+            payload["cipher"], encoding="utf-8")
+        store = srv.Store(tmp)
+        self.assertEqual(len(store.history), 1)  # 加载时不过期
+        self.assertTrue((blobs / payload["hash"]).exists())
+        store.push("brand new", "a")  # 写入时顺手清掉过期的图片
+        kinds = [c.get("kind", "text") for c in store.history]
+        self.assertNotIn("image", kinds)
+        self.assertEqual([c["text"] for c in store.history
+                          if c.get("kind", "text") == "text"],
+                         ["brand new"])
+        self.assertEqual(store.latest()["text"], "brand new")
+        self.assertFalse((blobs / payload["hash"]).exists())
+
+    def test_clear_history_deletes_blobs(self):
+        grant = self._request_token("清空删图")
+        tok = grant["token"]
+        _, payload, _ = self._push_image(tok, 7)
+        self.assertTrue(
+            self._blob_path(grant["user_id"], payload["hash"]).exists())
+        code, body = self.req("DELETE", "/history", token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["deleted"], 1)
+        self.assertFalse(
+            self._blob_path(grant["user_id"], payload["hash"]).exists())
+        self.assertEqual(
+            self.req("GET", "/blob/" + payload["hash"], token=tok)[0],
+            404)
+
+    def test_delete_account_deletes_blobs(self):
+        grant = self._request_token("注销删图")
+        tok = grant["token"]
+        self._push_image(tok, 8)
+        code, body = self.req("DELETE", "/account",
+                              {"name": "注销删图"}, token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertFalse(
+            (srv.MANAGER.dir / "users" / grant["user_id"]).exists())
+
+    def test_blob_isolation_and_errors(self):
+        grant = self._request_token("blob 隔离")
+        tok = grant["token"]
+        _, payload, _ = self._push_image(tok, 9)
+        other = self._request_token("别人看不到图")
+        # 别人的 token 取我的 blob：404（不泄露存在性）。
+        self.assertEqual(
+            self.req("GET", "/blob/" + payload["hash"],
+                     token=other["token"])[0], 404)
+        # 不存在的 hash：404；hash 格式不对：400；不鉴权：401。
+        unknown = "0" * 64
+        self.assertEqual(
+            self.req("GET", "/blob/" + unknown, token=tok)[0], 404)
+        self.assertEqual(
+            self.req("GET", "/blob/not-a-hash", token=tok)[0], 400)
+        self.assertEqual(
+            self.req("GET", "/blob/" + payload["hash"],
+                     token=None)[0], 401)
+
+    def test_image_rate_limit(self):
+        old = srv.MANAGER
+        srv.MANAGER = _fresh_manager(image_rate_limit=2)
+        try:
+            tok = "test-token"
+            for n in range(2):
+                payload, _ = self._image(200 + n)
+                code, body = self.req("POST", "/clip/image", payload,
+                                      token=tok)
+                self.assertEqual(code, 200, body)
+            payload, _ = self._image(202)
+            code, _ = self.req("POST", "/clip/image", payload, token=tok)
+            self.assertEqual(code, 429)
+        finally:
+            srv.MANAGER = old
+
+    def test_migrate_preserves_images_with_same_kid(self):
+        grant = self._request_token("迁移保图")
+        tok = grant["token"]
+        kid = "abcd1234abcd1234"
+        _, payload, _ = self._push_image(tok, 10, kid=kid)
+        # 先推一行 v1 文字，再用同一把密钥迁移：图片留着，文字换成密文。
+        self.req("POST", "/clip", {"text": "待迁移的文字"}, token=tok)
+        clips = [{
+            "cipher": payload["cipher"],  # 内容不重要，格式对就行
+            "hash": "e" * 64, "kid": kid,
+            "device": "mac", "ts": "2026-12-04T00:00:00+00:00",
+        }]
+        code, body = self.req("POST", "/migrate", {"clips": clips},
+                              token=tok)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["migrated"], 1)
+        _, imgs = self.req("GET", "/images?limit=20", token=tok)
+        self.assertEqual(len(imgs["clips"]), 1)
+        self.assertEqual(imgs["clips"][0]["hash"], payload["hash"])
+        self.assertTrue(
+            self._blob_path(grant["user_id"], payload["hash"]).exists())
+        # 另一把密钥的图片已在库里时，迁移直接 409。
+        grant2 = self._request_token("迁移撞密钥")
+        tok2 = grant2["token"]
+        self._push_image(tok2, 11, kid="1111111111111111")
+        clips2 = [{
+            "cipher": payload["cipher"], "hash": "f" * 64,
+            "kid": "2222222222222222",
+            "device": "mac", "ts": "2026-12-04T00:00:00+00:00",
+        }]
+        code, _ = self.req("POST", "/migrate", {"clips": clips2},
+                           token=tok2)
+        self.assertEqual(code, 409)

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -8,6 +9,13 @@ import 'package:http/http.dart' as http;
 /// `cipher` (base64 envelope) + `kid` instead, and `text` is '' —
 /// the client decrypts locally. `hash` is the dedup fingerprint in
 /// both versions (v1: sha256 of the text, v2: HMAC of the plaintext).
+///
+/// Image clips (Phase 5) have `kind` == 'image' and carry a reference
+/// instead of content: `format`/`width`/`height`/`size` plus `thumb`
+/// (base64 envelope of the thumbnail, '' when there is none). The full
+/// ciphertext lives in a blob file on the server and is fetched with
+/// [ClipApi.getBlob]; `thumbnail` holds the decrypted thumbnail bytes
+/// once the client has decoded them (never from JSON).
 class Clip {
   const Clip({
     required this.id,
@@ -19,6 +27,13 @@ class Clip {
     this.cipher = '',
     this.kid = '',
     this.version = 1,
+    this.kind = 'text',
+    this.format = '',
+    this.width = 0,
+    this.height = 0,
+    this.size = 0,
+    this.thumb = '',
+    this.thumbnail,
   });
 
   factory Clip.fromJson(Map<String, dynamic> json) {
@@ -32,6 +47,12 @@ class Clip {
       cipher: json['cipher'] as String? ?? '',
       kid: json['kid'] as String? ?? '',
       version: json['v'] as int? ?? 1,
+      kind: json['kind'] as String? ?? 'text',
+      format: json['format'] as String? ?? '',
+      width: json['width'] as int? ?? 0,
+      height: json['height'] as int? ?? 0,
+      size: json['size'] as int? ?? 0,
+      thumb: json['thumb'] as String? ?? '',
     );
   }
 
@@ -50,6 +71,89 @@ class Clip {
 
   /// 1 = plaintext era, 2 = end-to-end encrypted.
   final int version;
+
+  /// 'text' or 'image' (Phase 5).
+  final String kind;
+
+  /// Image only: 'png' | 'jpeg' | 'webp' (the prepared form).
+  final String format;
+
+  /// Image only: prepared dimensions in pixels.
+  final int width;
+  final int height;
+
+  /// Image only: plaintext byte count of the prepared image.
+  final int size;
+
+  /// Image only: base64 envelope of the thumbnail ('' when none).
+  final String thumb;
+
+  /// Image only, client-side: decrypted thumbnail bytes for display.
+  /// Never serialized; set by [SyncService] after decrypting [thumb].
+  final Uint8List? thumbnail;
+
+  bool get isImage => kind == 'image';
+
+  /// "800×600 · 123KB" for the UI; '' for text clips.
+  String get imageLabel {
+    if (!isImage) return '';
+    final kb = size >= 1024 ? '${(size / 1024).round()}KB' : '$size B';
+    return '$width×$height · $kb';
+  }
+
+  Clip copyWith({Uint8List? thumbnail, String? text}) => Clip(
+        id: id,
+        hash: hash,
+        text: text ?? this.text,
+        device: device,
+        ts: ts,
+        changed: changed,
+        cipher: cipher,
+        kid: kid,
+        version: version,
+        kind: kind,
+        format: format,
+        width: width,
+        height: height,
+        size: size,
+        thumb: thumb,
+        thumbnail: thumbnail ?? this.thumbnail,
+      );
+}
+
+/// One image's full ciphertext (Phase 5, `GET /blob/<hash>`).
+class ImageBlob {
+  const ImageBlob({
+    required this.hash,
+    required this.cipher,
+    required this.kid,
+    required this.format,
+    required this.width,
+    required this.height,
+    required this.size,
+  });
+
+  factory ImageBlob.fromJson(Map<String, dynamic> json) {
+    return ImageBlob(
+      hash: json['hash'] as String? ?? '',
+      cipher: json['cipher'] as String? ?? '',
+      kid: json['kid'] as String? ?? '',
+      format: json['format'] as String? ?? '',
+      width: json['width'] as int? ?? 0,
+      height: json['height'] as int? ?? 0,
+      size: json['size'] as int? ?? 0,
+    );
+  }
+
+  final String hash;
+
+  /// base64(nonce ‖ ciphertext ‖ tag) of the prepared image bytes.
+  final String cipher;
+  final String kid;
+  final String format;
+  final int width;
+  final int height;
+  final int size;
 }
 
 class TokenGrant {
@@ -205,6 +309,78 @@ class ClipApi {
         .timeout(const Duration(seconds: 5));
     if (res.statusCode == 200) {
       return Clip.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// v2 image push (Phase 5): the server stores the full ciphertext
+  /// in a blob file and the history entry keeps only the reference +
+  /// thumbnail envelope. [size] is the plaintext byte count of the
+  /// prepared image; the server checks it against the envelope length.
+  /// 30s timeout: a 5MB image upload takes longer than a text push.
+  /// Throws [ApiException] (413 when the image or thumb is too big).
+  Future<Clip> pushImage({
+    required String cipher,
+    required String hash,
+    required String kid,
+    required String device,
+    required String format,
+    required int width,
+    required int height,
+    required int size,
+    String thumb = '',
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/clip/image'),
+          headers: _headers,
+          body: jsonEncode({
+            'v': 2,
+            'cipher': cipher,
+            'hash': hash,
+            'kid': kid,
+            'device': device,
+            'format': format,
+            'width': width,
+            'height': height,
+            'size': size,
+            'thumb': thumb,
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (res.statusCode == 200) {
+      return Clip.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Fetch one image's full ciphertext (Phase 5, `GET /blob/<hash>`).
+  /// 404 when the blob is gone (expired, cleared, or never existed).
+  Future<ImageBlob> getBlob(String hash) async {
+    final res = await http
+        .get(Uri.parse('$baseUrl/blob/$hash'), headers: _headers)
+        .timeout(const Duration(seconds: 30));
+    if (res.statusCode == 200) {
+      return ImageBlob.fromJson(
+          jsonDecode(res.body) as Map<String, dynamic>);
+    }
+    throw ApiException(res.statusCode, res.body);
+  }
+
+  /// Image-only history (Phase 5, GET /images). The server counts
+  /// images separately (latest 20); entries carry the reference +
+  /// thumbnail envelope, never the full ciphertext.
+  Future<List<Clip>> images({int limit = 20}) async {
+    final uri = Uri.parse('$baseUrl/images')
+        .replace(queryParameters: {'limit': '$limit'});
+    final res =
+        await http.get(uri, headers: _headers).timeout(const Duration(seconds: 5));
+    if (res.statusCode == 200) {
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      final clips = body['clips'] as List<dynamic>? ?? [];
+      return clips
+          .map((c) => Clip.fromJson(c as Map<String, dynamic>))
+          .toList();
     }
     throw ApiException(res.statusCode, res.body);
   }

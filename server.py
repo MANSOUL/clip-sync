@@ -15,14 +15,34 @@
   v2 密文写入：服务端只校验信封格式（base64 / 64 位 hex 指纹 /
   kid），不解密、不记内容。密文上限 300000 字符（200KB 明文约
   273KB base64），超了返回 413。
+- POST /clip/image {"v": 2, "cipher": "base64(nonce‖密文‖tag)",
+              "hash": "<HMAC-SHA256(主密钥, 图片字节) hex>", "kid": "...",
+              "device": "mac", "format": "png|jpeg|webp",
+              "width": 800, "height": 600, "size": 123456,
+              "thumb": "base64(缩略图密文，可选）"}
+  -> {"id", "hash", "kind": "image", "format", "width", "height",
+      "size", "thumb", "kid", "v": 2, "device", "ts", "changed": true}
+  阶段 5 图片写入：只接受 v2 密文（图片没有明文时代）。单张明文
+  上限 5MB（客户端先压缩到长边 2048 再加密），密文上限约 7MB
+  base64；请求体上限 8MB，与文字通道分开限速（每 IP 每小时
+  30 次）。图片密文不进 history.jsonl，存在独立文件
+  data/users/<id>/blobs/<hash>；历史里只存引用与缩略图密文。
+  图片历史单独计数：最近 20 张，同样 30 天过期。
+- GET /blob/<hash> -> {"hash", "cipher", "kid", "v": 2, "format",
+  "width", "height", "size"}（鉴权；取一条图片的完整密文）。
+- GET /images?limit=20 -> {"clips": [...]}（鉴权；只返回图片条目，
+  新在前；条目只有引用与缩略图密文，没有完整密文）。
 - POST /migrate {"clips": [{cipher, hash, kid, device, ts}, ...]}
   -> {"migrated": n, "crypto_version": 2, "kid": "..."}
   客户端迁移：用一批 v2 密文整体替换历史并标记该用户为 v2；已用
   另一把密钥迁移过返回 409。
 - GET /clip[?since=<hash>]
   -> 最新一条；since 命中时返回 {"changed": false}，客户端轮询省流量。
-  还没有任何内容时返回 204。v2 条目没有 text 字段，只有 cipher。
-- GET /history?limit=20 -> 最近的若干条，新在前（恢复旧剪切内容用）。
+  还没有任何内容时返回 204。v2 条目没有 text 字段，只有 cipher；
+  图片条目是引用（kind: "image"，没有 cipher），完整密文走
+  GET /blob/<hash> 取。
+- GET /history?limit=20 -> 最近的若干条，新在前（恢复旧剪切内容用；
+  文字与图片混排，图片条目只有引用与缩略图密文）。
 - GET /health -> {"ok": true}（不鉴权，不泄露内容，只报存活）。
 - GET /me -> {"user_id", "name"}（鉴权；客户端用它校验手动粘贴的
   token 属于谁，token 无效时 401）。
@@ -61,7 +81,9 @@ current.json + history.jsonl，互相看不见。环境变量里的 CLIP_TOKEN
 存储：data/users.json（token -> {user_id, name, created_at,
 device, device_id, last_seen}；阶段 3 起按设备发 Token）、
 data/users/<user_id>/current.json + history.jsonl（每人最多 100 条，
-且不超过 30 天——过期条目在每次写入时顺手清掉）、
+且不超过 30 天——过期条目在每次写入时顺手清掉；图片条目也在
+history.jsonl 里，但只有引用与缩略图密文，完整密文存在
+blobs/<hash>，图片单独计数最近 20 张）、
 data/audit.jsonl（写操作审计日志，只记动作与用户 id）、
 重启不丢。
 
@@ -74,6 +96,7 @@ data/audit.jsonl（写操作审计日志，只记动作与用户 id）、
 环境变量：CLIP_TOKEN（必填，没有就拒绝启动）、PORT（默认 8899）、
 DATA_DIR（默认 ./data）、CLIP_MAX_TEXT（默认 200000 字符）。
 """
+import base64
 import hashlib
 import json
 import os
@@ -109,6 +132,18 @@ HISTORY_TTL_DAYS = 30  # 历史最长保留天数（阶段 3 隐私闭环）
 MUTATION_RATE_LIMIT = 30  # 写操作（发设备 token / 吊销 / 轮换 /
 # 清空 / 注销）每 IP 每小时上限，沿用 /request-token 的限速思路
 MUTATION_RATE_WINDOW = 3600
+# 阶段 5 图片同步：单张明文上限 5MB（客户端先压缩到长边 2048、
+# 转 JPEG/PNG 再加密）；信封是 base64(nonce 24B‖密文‖tag)，5MB
+# 明文约 6.7MB 字符，7MB 留余量。请求体 8MB，图片上传单独限速
+# （与文字通道分开的桶）。
+MAX_IMAGE_BYTES = 5_000_000
+MAX_IMAGE_CIPHER = 7_000_000
+MAX_THUMB_CIPHER = 200_000
+MAX_IMAGE_BODY = 8_000_000
+MAX_IMAGES = 20  # 图片历史单独计数：最近 20 张
+IMAGE_RATE_LIMIT = 30
+IMAGE_RATE_WINDOW = 3600
+IMAGE_FORMATS = ("png", "jpeg", "webp")
 LAST_SEEN_THROTTLE = 300  # 设备“最近活跃”每 5 分钟最多落盘一次
 AUDIT_MAX_BYTES = 1_000_000  # 审计日志超 1MB 时只留最近 1000 行
 
@@ -155,7 +190,6 @@ def _is_b64(s) -> bool:
     if not isinstance(s, str) or not s:
         return False
     try:
-        import base64
         base64.b64decode(s, validate=True)
         return True
     except Exception:
@@ -175,12 +209,17 @@ class Store:
     def __init__(self, data_dir: Path):
         self.dir = data_dir
         self.dir.mkdir(parents=True, exist_ok=True)
+        # 阶段 5：图片完整密文按条目存独立文件 blobs/<hash>，历史里
+        # 只留引用与缩略图密文。
+        self.blobs_dir = self.dir / "blobs"
+        self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.current = None  # dict | None
-        self.history = []  # 新在前
+        self.history = []  # 新在前；文字与图片条目混排（图片无 cipher）
         self.crypto_version = 1  # 1 = 明文时代，2 = 已迁移到密文
         self.kid = None  # v2 密钥指纹（kid），迁移时写入
         self._load()
+        self._prune_blobs()
 
     def _load(self):
         cur = self.dir / "current.json"
@@ -243,6 +282,41 @@ class Store:
                            encoding="utf-8")
         hist.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n"
                                 for r in self.history), encoding="utf-8")
+        # 阶段 5：历史里没了引用的 blob 文件顺手删掉（过期、超 20
+        # 张、清空都走这里），避免图片密文在磁盘上越积越多。
+        self._prune_blobs()
+
+    def _save_blob(self, fingerprint: str, cipher: str):
+        """图片完整密文存 blobs/<hash>（文件内容就是 base64 信封）。"""
+        self.blobs_dir.mkdir(parents=True, exist_ok=True)
+        (self.blobs_dir / fingerprint).write_text(cipher, encoding="utf-8")
+
+    def _blob_cipher(self, fingerprint: str):
+        """取一条图片的完整密文；没有返回 None（调用方回 404）。"""
+        try:
+            return (self.blobs_dir / fingerprint).read_text(
+                encoding="utf-8")
+        except (OSError, ValueError):
+            return None
+
+    def _prune_blobs(self):
+        """删掉历史与 current 都不再引用的 blob 文件。只删本用户
+        blobs 目录里的文件，且文件名必须是 64 位 hex（防误删）。"""
+        try:
+            referenced = {c.get("hash") for c in self.history}
+            if self.current is not None:
+                referenced.add(self.current.get("hash"))
+            for path in self.blobs_dir.iterdir():
+                if (len(path.name) == 64
+                        and all(ch in "0123456789abcdef"
+                                for ch in path.name.lower())
+                        and path.name not in referenced):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def clear(self) -> int:
         """清空历史与 current（DELETE /history）。返回删除的条数。
@@ -295,6 +369,52 @@ class Store:
             self._save()
             return dict(clip)
 
+    def push_image(self, cipher: str, fingerprint: str, kid: str,
+                   device: str, fmt: str, width: int, height: int,
+                   size: int, thumb: str) -> dict:
+        """存一条 v2 图片：完整密文进 blobs/<hash>，历史里只留引用
+        与缩略图密文（调用方已校验信封与尺寸）。去重逻辑与文字相
+        同，只是 hash 是客户端算好的 HMAC 指纹。图片历史单独计数
+        （最近 20 张），总条数仍受 100 条上限约束。"""
+        with self.lock:
+            if self.current and self.current.get("hash") == fingerprint:
+                return dict(self.current, changed=False)
+            clip = {"id": uuid.uuid4().hex[:12], "hash": fingerprint,
+                    "kind": "image", "format": fmt, "width": width,
+                    "height": height, "size": size, "thumb": thumb or "",
+                    "kid": kid, "v": 2, "device": device, "ts": _now(),
+                    "changed": True}
+            self.current = clip
+            rest = [c for c in self.history
+                    if c.get("hash") != fingerprint][:MAX_HISTORY - 1]
+            self.history = [clip] + rest
+            # 图片单独计数：超过 20 张时删最旧的图片条目（文字不受影响）。
+            seen_images = 0
+            kept = []
+            for c in self.history:
+                if c.get("kind") == "image":
+                    seen_images += 1
+                    if seen_images > MAX_IMAGES:
+                        continue
+                kept.append(c)
+            self.history = kept
+            self._save_blob(fingerprint, cipher)
+            self._save()
+            return dict(clip)
+
+    def blob_entry(self, fingerprint: str):
+        """找一条图片的历史条目（current 里也找）；没有返回 None。"""
+        with self.lock:
+            if (self.current is not None
+                    and self.current.get("hash") == fingerprint
+                    and self.current.get("kind") == "image"):
+                return dict(self.current)
+            for c in self.history:
+                if (c.get("hash") == fingerprint
+                        and c.get("kind") == "image"):
+                    return dict(c)
+            return None
+
     def migrate(self, clips, kid: str) -> int:
         """客户端迁移：用一批 v2 密文整体替换历史，并标记该用户为 v2。
 
@@ -306,6 +426,14 @@ class Store:
         with self.lock:
             if self.crypto_version == 2 and self.kid != kid:
                 raise MigrateConflict()
+            # 阶段 5：已有的图片条目是 v2 密文引用，迁移时保留（只换
+            # 文字部分）。图片 kid 必须与迁移 kid 一致，否则说明另
+            # 一把密钥的图片已在库里——拒绝，避免两把密钥混存。
+            images = [c for c in self.history
+                      if c.get("kind") == "image"]
+            for im in images:
+                if im.get("kid") and im.get("kid") != kid:
+                    raise MigrateConflict()
             seen = set()
             fresh = []
             for c in clips:
@@ -319,13 +447,15 @@ class Store:
                     "device": c.get("device") or "unknown",
                     "ts": c.get("ts") or _now(), "changed": True,
                 })
-            self.history = fresh[:MAX_HISTORY]
+            merged = sorted(fresh + images,
+                            key=lambda c: c.get("ts", ""), reverse=True)
+            self.history = merged[:MAX_HISTORY]
             self.current = dict(self.history[0]) if self.history else None
             self.crypto_version = 2
             self.kid = kid
             self._save()
             self._save_meta()
-            return len(self.history)
+            return len(fresh)
 
     def latest(self):
         with self.lock:
@@ -334,6 +464,12 @@ class Store:
     def recent(self, limit: int):
         with self.lock:
             return [dict(c) for c in self.history[:limit]]
+
+    def recent_images(self, limit: int):
+        """只返回图片条目（引用与缩略图密文），新在前。"""
+        with self.lock:
+            return [dict(c) for c in self.history
+                    if c.get("kind") == "image"][:limit]
 
 
 def _sanitize_name(name) -> str:
@@ -534,7 +670,9 @@ class StoreManager:
                  max_users: int = MAX_USERS, rate_limit: int = RATE_LIMIT,
                  rate_window: int = RATE_WINDOW,
                  mutation_rate_limit: int = MUTATION_RATE_LIMIT,
-                 mutation_rate_window: int = MUTATION_RATE_WINDOW):
+                 mutation_rate_window: int = MUTATION_RATE_WINDOW,
+                 image_rate_limit: int = IMAGE_RATE_LIMIT,
+                 image_rate_window: int = IMAGE_RATE_WINDOW):
         self.dir = data_dir
         self.dir.mkdir(parents=True, exist_ok=True)
         self.users_dir = self.dir / "users"
@@ -545,10 +683,14 @@ class StoreManager:
         self.rate_window = rate_window
         self.mutation_rate_limit = mutation_rate_limit
         self.mutation_rate_window = mutation_rate_window
+        self.image_rate_limit = image_rate_limit
+        self.image_rate_window = image_rate_window
         self.lock = threading.Lock()
         self._stores = {}  # user_id -> Store
         self._rate = {}  # ip -> [timestamp, ...]
         self._mutation_rate = {}  # ip -> [timestamp, ...]
+        self._image_rate = {}  # ip -> [timestamp, ...]（阶段 5：图片上传
+        # 单独的桶，与文字通道分开限流）
         self._touch_at = {}  # token -> 上次落盘 last_seen 的时间
         self.registry = UserRegistry(data_dir, owner_token)
         self._migrate_owner_data()
@@ -651,6 +793,20 @@ class StoreManager:
             self._mutation_rate[ip] = hits
             return True
 
+    def check_image_rate(self, ip: str) -> bool:
+        """图片上传限速（阶段 5）：与文字通道分开的桶——一张图片
+        是文字的几十倍体积，刷图片接口的成本另算。"""
+        now = time.time()
+        with self.lock:
+            hits = [t for t in self._image_rate.get(ip, [])
+                    if now - t < self.image_rate_window]
+            if len(hits) >= self.image_rate_limit:
+                self._image_rate[ip] = hits
+                return False
+            hits.append(now)
+            self._image_rate[ip] = hits
+            return True
+
 
 MANAGER = None  # main() 里建，测试直接替换
 
@@ -747,6 +903,16 @@ class Handler(BaseHTTPRequestHandler):
                 limit = 20
             limit = max(1, min(limit, MAX_HISTORY))
             return self._send(200, {"clips": store.recent(limit)})
+        if parsed.path == "/images":
+            # 阶段 5：只返回图片条目（引用与缩略图密文），新在前。
+            try:
+                limit = int(parse_qs(parsed.query).get("limit", ["20"])[0])
+            except ValueError:
+                limit = 20
+            limit = max(1, min(limit, MAX_IMAGES))
+            return self._send(200, {"clips": store.recent_images(limit)})
+        if parsed.path.startswith("/blob/"):
+            return self._get_blob(store, parsed.path[6:])
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -761,6 +927,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._token_revoke()
         if parsed.path == "/token/rotate":
             return self._token_rotate()
+        if parsed.path == "/clip/image":
+            return self._push_image()
         if parsed.path != "/clip":
             return self._send(404, {"error": "not found"})
         user = self._authed_user()
@@ -804,6 +972,87 @@ class Handler(BaseHTTPRequestHandler):
         device = device if isinstance(device, str) and device else "unknown"
         return self._send(200, store.push_v2(
             cipher, fingerprint.lower(), kid, device[:32]))
+
+    def _get_blob(self, store, fingerprint):
+        """取一条图片的完整密文（阶段 5）。hash 不是 64 位 hex 回
+        400；条目或 blob 文件不存在回 404。blob 按用户目录隔离，
+        只能取到本用户的。"""
+        if not _is_hex64(fingerprint):
+            return self._send(400, {"error": "bad hash"})
+        entry = store.blob_entry(fingerprint.lower())
+        if entry is None:
+            return self._send(404, {"error": "not found"})
+        cipher = store._blob_cipher(fingerprint.lower())
+        if cipher is None:
+            return self._send(404, {"error": "not found"})
+        return self._send(200, {
+            "hash": fingerprint.lower(), "cipher": cipher,
+            "kid": entry.get("kid", ""), "v": 2,
+            "format": entry.get("format", ""),
+            "width": entry.get("width", 0),
+            "height": entry.get("height", 0),
+            "size": entry.get("size", 0),
+        })
+
+    def _push_image(self):
+        """图片写入（阶段 5）：只接受 v2 密文。服务端校验信封格式、
+        尺寸与明文大小的一致性（解码后长度必须等于 size + 40，即
+        nonce 24B + tag 16B），不解密、不记内容。"""
+        user = self._authed_user()
+        if user is None:
+            return self._send(401, {"error": "unauthorized"})
+        if not MANAGER.check_image_rate(self.client_address[0]):
+            return self._send(429, {"error": "too many requests"})
+        payload = self._read_json(limit=MAX_IMAGE_BODY)
+        if not isinstance(payload, dict):
+            return self._send(400, {"error": "bad json"})
+        if payload.get("v") not in (None, 2):
+            return self._send(400, {"error": "bad version"})
+        cipher = payload.get("cipher")
+        if not _is_b64(cipher):
+            return self._send(400, {"error": "bad cipher"})
+        if len(cipher) > MAX_IMAGE_CIPHER:
+            return self._send(413, {"error": "cipher too long"})
+        fingerprint = payload.get("hash")
+        if not _is_hex64(fingerprint):
+            return self._send(400, {"error": "bad hash"})
+        kid = payload.get("kid")
+        if not isinstance(kid, str) or not kid or len(kid) > 64:
+            return self._send(400, {"error": "bad kid"})
+        fmt = payload.get("format")
+        if fmt not in IMAGE_FORMATS:
+            return self._send(400, {"error": "bad format"})
+        width = payload.get("width")
+        height = payload.get("height")
+        size = payload.get("size")
+        # bool 是 int 的子类，JSON 的 true/false 必须先排除。
+        if (not isinstance(width, int) or isinstance(width, bool)
+                or not 1 <= width <= 10000
+                or not isinstance(height, int) or isinstance(height, bool)
+                or not 1 <= height <= 10000
+                or not isinstance(size, int) or isinstance(size, bool)
+                or not 1 <= size <= MAX_IMAGE_BYTES):
+            return self._send(400, {"error": "bad dimensions"})
+        thumb = payload.get("thumb", "")
+        if thumb is None:
+            thumb = ""
+        if not isinstance(thumb, str):
+            return self._send(400, {"error": "bad thumb"})
+        if thumb and (not _is_b64(thumb)
+                      or len(thumb) > MAX_THUMB_CIPHER):
+            return self._send(413, {"error": "thumb too long"})
+        try:
+            raw = base64.b64decode(cipher, validate=True)
+        except Exception:
+            return self._send(400, {"error": "bad cipher"})
+        if len(raw) != size + 40:
+            return self._send(400, {"error": "size mismatch"})
+        device = payload.get("device")
+        device = device if isinstance(device, str) and device else "unknown"
+        store = MANAGER.store_for(user["user_id"])
+        return self._send(200, store.push_image(
+            cipher, fingerprint.lower(), kid, device[:32], fmt,
+            width, height, size, thumb))
 
     def _migrate(self):
         """客户端迁移：用一批 v2 密文整体替换该用户的历史，并标记 v2。

@@ -31,7 +31,13 @@ iPhone ─┘  快捷指令点一下（推 + 拉）
 - 防回环：每条剪切内容有 sha256 hash，客户端只在本地 hash 与“上次
   同步的 hash”不同时才推，拉到不同的 hash 才写剪贴板——A 推给 B，
   B 不会再原样推回来。
-- v1 只同步文字（单条上限 20 万字）；图片、文件以后再加。
+- v1 只同步文字（单条上限 20 万字）。图片同步（阶段 5）：复制截图或
+  图片也会同步——发送端先压缩到长边 2048、转 JPEG/PNG（单张上限
+  5MB），再用同一把主密钥加密后上传（`POST /clip/image`，完整密文
+  存在 `blobs/<hash>`，历史里只有引用与缩略图密文；`GET /blob/<hash>`
+  取完整密文，`GET /images` 只看图片）。图片历史单独计数：最近
+  20 张，同样 30 天过期。桌面端自动监听剪贴板图片；手机端打开 App
+  或从其他 App 分享图片进来时同步。
 
 ## 现状与诚实说明（先看这段）
 
@@ -68,7 +74,8 @@ iPhone）打开 App 自动同步一次 + 手动“立即同步”——系统不
   `GET /health`（不鉴权，只报存活）、`POST /request-token`（不鉴权，
   自动发 token）、`GET /me`、`GET /devices`、`POST /token/device`、
   `POST /token/revoke`、`POST /token/rotate`、`DELETE /history`、
-  `DELETE /account`。
+  `DELETE /account`、`POST /clip/image`、`GET /blob/<hash>`、
+  `GET /images?limit=20`（图片接口单独限速：每 IP 每小时 30 次）。
 
 ## 各端安装
 
