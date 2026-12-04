@@ -26,6 +26,8 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>扫码配对需要使用相机，扫描另一台设备上的配对二维码。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<!-- The clip-sync server is plain http:// (token auth, v1). -->

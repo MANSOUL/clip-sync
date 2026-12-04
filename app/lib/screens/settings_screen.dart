@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../settings_store.dart';
 import '../sync_service.dart';
+import 'qr_scan_screen.dart';
+import 'qr_show_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.settings, required this.sync});
@@ -107,13 +109,83 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
+  Future<void> _showQr() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => QrShowScreen(settings: widget.settings),
+      ),
+    );
+  }
+
+  Future<void> _scanQr() async {
+    final joined = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => QrScanScreen(sync: widget.sync),
+      ),
+    );
+    if (joined == true && mounted) {
+      _tokenCtrl.text = widget.settings.token;
+      _serverCtrl.text = widget.settings.serverUrl;
+      _nameCtrl.text = widget.settings.userName;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('扫码加入成功，开始同步')),
+      );
+      setState(() {}); // refresh the paired-devices list
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final configured = widget.settings.isConfigured;
+    // mobile_scanner supports Android / iOS / macOS; Windows keeps the
+    // manual pairing path (no camera scenario).
+    final canScan = Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          Text('扫码配对', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          const Text('新设备扫码加入，不用手打地址和 token。'),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton(
+                  onPressed: configured ? _showQr : null,
+                  child: const Text('显示配对二维码'),
+                ),
+              ),
+              if (canScan) ...[
+                const SizedBox(width: 12),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _scanQr,
+                    child: const Text('扫码加入'),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (!configured) ...[
+            const SizedBox(height: 8),
+            const Text('先申请或填写 token，才能显示配对二维码。'),
+          ],
+          if (widget.settings.pairedDevices.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            Text('已配对的设备',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 4),
+            Text('本机：${widget.settings.deviceName}'),
+            ...widget.settings.pairedDevices.map(
+              (d) => Text('通过扫码加入：${d.name}'),
+            ),
+          ],
+          const SizedBox(height: 24),
+          Text('手动填写（高级设置）',
+              style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 12),
           TextField(
             controller: _serverCtrl,
             decoration: const InputDecoration(

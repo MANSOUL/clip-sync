@@ -1,9 +1,33 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const String defaultServerUrl = 'http://8.148.235.80:8899';
+
+/// One device this device paired with by scanning its QR code
+/// (Phase 1 device-list prototype). The list is local only — the
+/// server never sees it.
+class PairedDevice {
+  const PairedDevice({required this.name, required this.pairedAt});
+
+  factory PairedDevice.fromJson(Map<String, dynamic> json) {
+    return PairedDevice(
+      name: json['name'] as String? ?? '',
+      pairedAt: DateTime.tryParse(json['at'] as String? ?? '') ??
+          DateTime.fromMillisecondsSinceEpoch(0),
+    );
+  }
+
+  final String name;
+  final DateTime pairedAt;
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'at': pairedAt.toIso8601String(),
+      };
+}
 
 /// Settings: the token lives in the OS keychain / credential store, everything
 /// else in SharedPreferences. The token is never written to a plain file.
@@ -15,6 +39,7 @@ class SettingsStore {
   static const _kUserName = 'user_name';
   static const _kLastHash = 'last_sync_hash';
   static const _kToken = 'clip_sync_token';
+  static const _kPairedDevices = 'paired_devices';
 
   final _secure = const FlutterSecureStorage();
 
@@ -30,6 +55,11 @@ class SettingsStore {
   /// '' means "no synced state known yet".
   String lastHash = '';
   bool autoSync = true;
+
+  /// Devices this device joined from by scanning their QR code, most
+  /// recent first (max 10). Local only; shown in Settings as the
+  /// device-list prototype (Phase 1).
+  List<PairedDevice> pairedDevices = [];
 
   /// Add http:// when the user typed a bare host:port. One place only —
   /// ClipApi never normalizes, so a stored URL is always usable as-is.
@@ -57,7 +87,38 @@ class SettingsStore {
     userName = prefs.getString(_kUserName) ?? '';
     lastHash = prefs.getString(_kLastHash) ?? '';
     autoSync = prefs.getBool(_kAutoSync) ?? true;
+    pairedDevices = _decodePairedDevices(prefs.getString(_kPairedDevices));
     token = await _secure.read(key: _kToken) ?? '';
+  }
+
+  static List<PairedDevice> _decodePairedDevices(String? raw) {
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final list = jsonDecode(raw) as List<dynamic>;
+      return list
+          .whereType<Map<String, dynamic>>()
+          .map(PairedDevice.fromJson)
+          .where((d) => d.name.isNotEmpty)
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Record a pairing source (the device whose QR code was scanned).
+  /// Same name re-pairs move to the front; the list is capped at 10.
+  Future<void> addPairedDevice(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    pairedDevices = [
+      PairedDevice(name: trimmed, pairedAt: DateTime.now()),
+      ...pairedDevices.where((d) => d.name != trimmed),
+    ].take(10).toList();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _kPairedDevices,
+      jsonEncode(pairedDevices.map((d) => d.toJson()).toList()),
+    );
   }
 
   Future<void> save() async {
