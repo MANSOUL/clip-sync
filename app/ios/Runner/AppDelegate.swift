@@ -15,10 +15,12 @@ import UIKit
 
     // Phase 5: clipboard images (read the foreground pasteboard, write
     // an image back). Same channel name as desktop/Android; the Dart
-    // side only hands over raw PNG bytes + a format tag.
+    // side only hands over raw PNG bytes + a format tag. The messenger
+    // comes from the application registrar — the implicit-engine
+    // bridge itself has no binaryMessenger member.
     let channel = FlutterMethodChannel(
       name: "clip_sync/clipboard",
-      binaryMessenger: engineBridge.binaryMessenger)
+      binaryMessenger: engineBridge.applicationRegistrar.messenger)
     channel.setMethodCallHandler { call, result in
       switch call.method {
       case "getClipboardImage":
