@@ -12,12 +12,11 @@ import 'qr_scan_screen.dart';
 import 'qr_show_screen.dart';
 import 'security_screen.dart';
 
-/// 设置总页（UI 改版，方向 1）。
+/// 设置总页（小狗邮差改版）。
 ///
-/// 以前 921 行十个分区挤在一个页面；现在这里只留两件事：带新设备
-/// 回家（扫码 / 粘贴配对码 / 申请加入），和三个子页入口——
-/// 我的设备、安全与暗号、诊断。服务器地址、token、密钥指纹这些
-/// 工程师概念只在“诊断”里出现。
+/// 这里只留两件事：给新设备安个家（扫码 / 粘贴配对码 / 申请加入），
+/// 和三个子页入口——我的设备、安全与暗号、诊断。服务器地址、
+/// token、密钥指纹这些工程师概念只在“诊断”里出现。
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.settings, required this.sync});
 
@@ -191,12 +190,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Text(
-            configured ? '带新设备回家' : '开始使用',
-            style: Theme.of(context).textTheme.titleMedium,
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      configured ? '给新设备安个家' : '开始使用',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    const Text('新设备扫个码，小汪就认得新地址了，'
+                        '不用手打一长串暗号。'),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Image.asset(
+                'assets/pup/spot-parcel.webp',
+                width: 110,
+                errorBuilder: (_, _, _) => const SizedBox(width: 110),
+              ),
+            ],
           ),
-          const SizedBox(height: 8),
-          const Text('新设备扫码加入，不用手打地址和 token。'),
           const SizedBox(height: 12),
           Row(
             children: [
@@ -269,10 +287,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Column(
               children: [
                 ListTile(
-                  leading:
-                      const Icon(Icons.devices, color: PuppyColors.teal),
+                  leading: const _SettingsBadge(icon: Icons.markunread_mailbox_outlined),
                   title: const Text('我的设备'),
-                  subtitle: const Text('小汪认识的家'),
+                  subtitle: const Text('小汪认识的地址'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => _open(DevicesScreen(
                     settings: widget.settings,
@@ -281,8 +298,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading:
-                      const Icon(Icons.lock, color: PuppyColors.teal),
+                  leading: const _SettingsBadge(icon: Icons.lock_outline),
                   title: const Text('安全与暗号'),
                   subtitle: const Text('暗号、隐私、清空历史、注销账号'),
                   trailing: const Icon(Icons.chevron_right),
@@ -293,8 +309,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading: const Icon(Icons.bug_report,
-                      color: PuppyColors.teal),
+                  leading: const _SettingsBadge(icon: Icons.bug_report_outlined),
                   title: const Text('诊断'),
                   subtitle: const Text('服务器地址、连接测试'),
                   trailing: const Icon(Icons.chevron_right),
@@ -335,6 +350,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 设置入口的邮票式小徽标：浅青绿底 + 青绿图标。
+class _SettingsBadge extends StatelessWidget {
+  const _SettingsBadge({required this.icon});
+
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: PuppyColors.tealSoft,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Icon(icon, color: PuppyColors.teal, size: 22),
     );
   }
 }

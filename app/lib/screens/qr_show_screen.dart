@@ -7,12 +7,12 @@ import '../puppy_ui.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
 
-/// 显示本机配对二维码（UI 改版，方向 1）。
+/// 显示本机配对二维码（小狗邮差改版）：小汪去新地址送信。
 ///
 /// 二维码是实时生成的，只在页面打开时存在，不存任何地方。
 /// 没有暗号时不显示二维码：没暗号的新设备读不了加密历史。
 /// 文字版配对码不再直接贴出原始 JSON——点“复制配对码”才进剪贴板。
-/// 页脚不再印服务器地址和密钥指纹，只显示暗号图案（用来和另一台
+/// 页脚不印服务器地址和密钥指纹，只显示暗号图案（用来和另一台
 /// 设备核对是不是同一把暗号）。
 class QrShowScreen extends StatefulWidget {
   const QrShowScreen({super.key, required this.settings, required this.sync});
@@ -48,10 +48,16 @@ class _QrShowScreenState extends State<QrShowScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('添加设备')),
       body: ListView(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.all(16),
         children: [
+          const SceneBanner(
+            asset: 'assets/pup/scene-deliver.webp',
+            aspectRatio: 2.2,
+          ),
+          const SizedBox(height: 16),
           const Text(
-            '用新设备扫这个码，2 分钟就能加入同步。',
+            '小汪去新地址送信啦——用新设备扫这个码，'
+            '2 分钟就能加入同步。',
             style: TextStyle(fontSize: 16),
           ),
           const SizedBox(height: 8),
@@ -79,15 +85,34 @@ class _QrShowScreenState extends State<QrShowScreen> {
               child: Text(_refreshing ? '同步中…' : '已同步过，重新显示'),
             ),
           ] else ...[
-            Center(
-              child: Container(
-                padding: const EdgeInsets.all(16),
-                color: Colors.white,
-                child: QrImageView(
-                  data: payload.encode(),
-                  version: QrVersions.auto,
-                  size: 240,
-                ),
+            LetterCard(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                children: [
+                  Center(
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      color: Colors.white,
+                      child: QrImageView(
+                        data: payload.encode(),
+                        version: QrVersions.auto,
+                        size: 240,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.pets, size: 16, color: PuppyColors.honey),
+                      SizedBox(width: 6),
+                      Text(
+                        '小汪的邀请信 · 扫码即到家',
+                        style: TextStyle(color: PuppyColors.muted),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 16),

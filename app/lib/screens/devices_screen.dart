@@ -5,11 +5,11 @@ import '../puppy_ui.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
 
-/// 我的设备（UI 改版，方向 1）：“小汪认识的家”。
+/// 我的设备（小狗邮差改版）：“小汪认识的地址”。
 ///
-/// 设备用友好名字显示；“吊销 token”改叫“让小汪忘掉它”，
-/// “轮换 Token”改叫“换个新登录”。破坏性操作一次确认说清后果，
-/// 不再双重确认。同步引擎、API 一律不动。
+/// 设备用友好名字显示，每台是一个信箱地址；“吊销 token”改叫
+/// “让小汪忘掉它”，“轮换 Token”改叫“换个新登录”。破坏性操作
+/// 一次确认说清后果，不再双重确认。同步引擎、API 一律不动。
 class DevicesScreen extends StatefulWidget {
   const DevicesScreen({super.key, required this.settings, required this.sync});
 
@@ -164,7 +164,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('同一个账号可以在多台设备上用，每台设备有自己的登录。'),
+          const Text('小汪认识的地址都在这里。同一个账号可以在多台设备上用，'
+              '每台设备有自己的登录。'),
           const SizedBox(height: 16),
           if (!configured) ...[
             const Text('先申请或扫码加入，才能看到设备列表。'),
@@ -183,18 +184,34 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 children: [
                   for (final device in _devices!) ...[
                     ListTile(
-                      leading: Icon(
-                        _deviceIcon(device),
-                        color: PuppyColors.teal,
+                      leading: Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: device.isCurrent
+                              ? PuppyColors.teal
+                              : PuppyColors.tealSoft,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Icon(
+                          _deviceIcon(device),
+                          color: device.isCurrent
+                              ? Colors.white
+                              : PuppyColors.teal,
+                          size: 22,
+                        ),
                       ),
                       title: Text(_deviceTitle(device)),
                       subtitle: Text(
-                        device.lastActive.isNotEmpty
-                            ? '最近活跃：${formatClipTs(device.lastActive)}'
-                            : '从未活跃',
+                        device.isCurrent
+                            ? '小汪正在这个地址'
+                            : device.lastActive.isNotEmpty
+                                ? '最近活跃：${formatClipTs(device.lastActive)}'
+                                : '从未活跃',
                       ),
                       trailing: device.isCurrent
-                          ? null
+                          ? const Icon(Icons.pets,
+                              color: PuppyColors.honey, size: 20)
                           : PopupMenuButton<String>(
                               enabled: _busyId != device.deviceId,
                               onSelected: (value) {

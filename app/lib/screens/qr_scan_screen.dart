@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../pairing.dart';
+import '../puppy_ui.dart';
 import '../sync_service.dart';
 
 /// Full-screen QR scanner: scan another device's pairing code to join
@@ -115,9 +116,18 @@ class _QrScanScreenState extends State<QrScanScreen> {
                   ),
                   const SizedBox(height: 8),
                 ],
-                const Text(
-                  '对准另一台设备上的配对二维码。',
-                  textAlign: TextAlign.center,
+                const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    AnimatedPuppy(mood: PuppyMood.running, height: 44),
+                    SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        '对准另一台设备上的配对二维码，小汪马上过去。',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 12),
                 TextButton(

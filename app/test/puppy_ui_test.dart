@@ -96,4 +96,145 @@ void main() {
         ?.resolve(<WidgetState>{});
     expect(bg, PuppyColors.teal);
   });
+
+  group('AnimatedPuppy', () {
+    for (final mood in PuppyMood.values) {
+      testWidgets('$mood pumps and animates without exceptions',
+          (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: AnimatedPuppy(mood: mood, height: 120)),
+          ),
+        );
+        // Advance through a full ambient cycle in steps; infinite
+        // animation means pumpAndSettle would hang, so pump manually.
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+        expect(find.byType(Image), findsOneWidget);
+      });
+    }
+
+    testWidgets('dozing shows floating zzz', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: AnimatedPuppy(mood: PuppyMood.dozing, height: 120),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 800));
+      expect(find.text('z'), findsWidgets);
+    });
+
+    testWidgets('celebrate increment plays a hop', (tester) async {
+      Widget app(int celebrate) => MaterialApp(
+            home: Scaffold(
+              body: AnimatedPuppy(
+                mood: PuppyMood.happy,
+                height: 120,
+                celebrate: celebrate,
+              ),
+            ),
+          );
+      await tester.pumpWidget(app(0));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpWidget(app(1));
+      await tester.pump(const Duration(milliseconds: 360));
+      expect(tester.takeException(), isNull);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('mood switch crossfades to the new pose', (tester) async {
+      Widget app(PuppyMood mood) => MaterialApp(
+            home: Scaffold(body: AnimatedPuppy(mood: mood, height: 120)),
+          );
+      await tester.pumpWidget(app(PuppyMood.dozing));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpWidget(app(PuppyMood.running));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('letter components', () {
+    testWidgets('LetterCard shows stamp and content', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: LetterCard(
+              stamp: StampBadge(isImage: false),
+              child: Text('一封信'),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('一封信'), findsOneWidget);
+      expect(find.text('文字'), findsOneWidget);
+      expect(find.byType(AirmailStripe), findsOneWidget);
+    });
+
+    testWidgets('image stamp says 图片', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: StampBadge(isImage: true)),
+        ),
+      );
+      expect(find.text('图片'), findsOneWidget);
+    });
+
+    testWidgets('LetterDropIn settles to full opacity', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: LetterDropIn(child: Text('新信'))),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 700));
+      final opacity = tester.widget<Opacity>(find.byType(Opacity).first);
+      expect(opacity.opacity, 1);
+    });
+  });
+
+  group('narrow width layout', () {
+    testWidgets('animated puppy fits a 320px stage in every mood',
+        (tester) async {
+      for (final mood in PuppyMood.values) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 320,
+                  child: AnimatedPuppy(mood: mood, height: 140),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 700));
+        expect(tester.takeException(), isNull, reason: '$mood overflowed');
+      }
+    });
+
+    testWidgets('letter card with stamp fits 320px', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 320,
+                child: LetterCard(
+                  stamp: StampBadge(isImage: true, size: 38),
+                  child: Text('一封从安卓手机寄来的信，内容有点长需要换行显示看看'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

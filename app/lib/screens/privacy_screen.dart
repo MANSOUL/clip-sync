@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../privacy_policy.dart';
 import '../puppy_ui.dart';
 
-/// 隐私政策页（UI 改版，方向 1）：按节排版，不再是一整段文本墙。
+/// 隐私政策页：按节排版，不再是一整段文本墙。
 /// 文字与仓库根目录的 PRIVACY.md 是同一份，见 privacy_policy.dart。
 class PrivacyScreen extends StatelessWidget {
   const PrivacyScreen({super.key});
@@ -15,6 +15,8 @@ class PrivacyScreen extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
+          const Center(child: PuppyImage(mood: PuppyMood.happy, height: 96)),
+          const SizedBox(height: 12),
           const Text(
             'ClipPup 只做一件事：把你的剪贴板内容在你自己的设备之间同步。',
             style: TextStyle(fontSize: 16),

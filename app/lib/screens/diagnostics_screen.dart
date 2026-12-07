@@ -4,7 +4,7 @@ import '../puppy_ui.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
 
-/// 诊断（UI 改版，方向 1）。
+/// 诊断。
 ///
 /// 服务器地址、token、设备名、连接测试都收在这里——平时用不到，
 /// 出问题才来。用户本人经常要调自己的服务器，所以入口放在设置

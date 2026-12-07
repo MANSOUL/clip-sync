@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -10,11 +11,13 @@ import '../sync_service.dart';
 import 'qr_scan_screen.dart';
 import 'settings_screen.dart';
 
-/// 首页（UI 改版，方向 1：小狗管家）。
+/// 首页（小狗邮差改版）。
 ///
-/// 结构：小狗状态区 → “小汪嘴里叼着”（当前剪贴板）→
-/// “小汪捡回来的”（按天分组的历史）。同步引擎、API、加密一律不动，
-/// 只有表现层、排版和文案变了。
+/// 世界观：剪贴内容是信，设备是地址，小汪叼着信在设备之间跑腿。
+/// 结构：会动的小汪状态区 → “小汪正在叼着的信”（当前剪贴板）→
+/// “小汪送到的信”（按天分组的历史，新信会掉进信箱）。
+/// 还没安家时先看欢迎页，讲清这 app 是干嘛的再配对。
+/// 同步引擎、API、加密一律不动，只有表现层、排版和文案变了。
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.settings, required this.sync});
 
@@ -27,6 +30,14 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int? _deviceCount;
+
+  /// 每自增一次，状态区的小汪就开心蹦一次（新信送到、复制成功）。
+  int _celebrate = 0;
+  String? _lastCurrentId;
+
+  /// 已经出现过的历史条目 id；新出现的才播“掉进信箱”动画。
+  /// null 表示还没见过历史（首次加载不播动画，免得整页乱掉）。
+  Set<String>? _seenHistoryIds;
 
   @override
   void initState() {
@@ -43,10 +54,19 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _onSyncChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // 新信送到（当前内容换了新 id）时让小汪蹦一下庆祝。
+    final currentId = widget.sync.currentClip?.id;
+    if (currentId != null &&
+        _lastCurrentId != null &&
+        currentId != _lastCurrentId) {
+      _celebrate++;
+    }
+    if (currentId != null) _lastCurrentId = currentId;
+    setState(() {});
   }
 
-  /// 设备数只用来在状态区显示“3 台设备”。失败时不许改写首页的
+  /// 设备数只用来在状态区显示“认识 3 个地址”。失败时不许改写首页的
   /// 同步状态文案（loadDevices 失败会写 statusMessage）。
   Future<void> _loadDeviceCount() async {
     final prev = widget.sync.statusMessage;
@@ -62,7 +82,7 @@ class _HomeScreenState extends State<HomeScreen> {
   PuppyMood _mood(SyncService sync) {
     switch (sync.status) {
       case SyncStatus.unconfigured:
-        return PuppyMood.pixel;
+        return PuppyMood.idle;
       case SyncStatus.syncing:
         return PuppyMood.running;
       case SyncStatus.ok:
@@ -79,17 +99,17 @@ class _HomeScreenState extends State<HomeScreen> {
       case SyncStatus.unconfigured:
         return '小汪还没安家';
       case SyncStatus.syncing:
-        return '小汪正在跑腿…';
+        return '小汪正在跑腿送信…';
       case SyncStatus.ok:
-        return '都同步好啦，汪！';
+        return '都送到啦，汪！';
       case SyncStatus.error:
-        return '小汪遇到点麻烦';
+        return '小汪在路上遇到点麻烦';
       case SyncStatus.idle:
-        return '小汪准备好了';
+        return '小汪眯一会儿，有信就出发';
     }
   }
 
-  /// 状态区第二行：设备数 + 上次同步；出错时显示可操作的错误原因。
+  /// 状态区第二行：地址数 + 上次同步；出错时显示可操作的错误原因。
   String _statusSub(SyncService sync) {
     if (sync.status == SyncStatus.unconfigured) {
       return '剪贴汪会在你的设备之间互相传剪贴板';
@@ -99,8 +119,8 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     final last = formatLastSync(sync.lastSyncAt);
     final parts = <String>[
-      if (_deviceCount != null) '$_deviceCount 台设备',
-      if (last.isEmpty) '还没同步过' else last,
+      if (_deviceCount != null) '认识 $_deviceCount 个地址',
+      if (last.isEmpty) '还没送过信' else last,
     ];
     return parts.join(' · ');
   }
@@ -112,7 +132,10 @@ class _HomeScreenState extends State<HomeScreen> {
             SettingsScreen(settings: widget.settings, sync: widget.sync),
       ),
     );
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() {});
+      if (widget.settings.isConfigured) _loadDeviceCount();
+    }
   }
 
   Future<void> _scanToJoin() async {
@@ -121,9 +144,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (joined == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('小汪到家啦，开始同步')),
+        const SnackBar(content: Text('小汪到家啦，开始送信')),
       );
-      setState(() {});
+      setState(() => _celebrate++);
+      _loadDeviceCount();
     }
   }
 
@@ -139,19 +163,94 @@ class _HomeScreenState extends State<HomeScreen> {
     widget.settings.save();
   }
 
-  /// 小狗状态区：约 1/3 屏，可收起（收起偏好会保存下来）。
+  bool get _canScan =>
+      Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+
+  // -------------------------------------------------------------------------
+  // 欢迎页：还没安家时先讲清这 app 是干嘛的，再配对
+  // -------------------------------------------------------------------------
+
+  Widget _welcomeCard() {
+    return Card(
+      clipBehavior: ui.Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SceneBanner(
+            asset: 'assets/pup/scene-welcome.webp',
+            aspectRatio: 3 / 2,
+          ),
+          Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '剪贴汪 · 小狗邮差',
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleLarge
+                      ?.copyWith(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                const _WelcomeLine(
+                  icon: Icons.mail_outline,
+                  text: '在任意设备复制文字或图片，小汪就叼着它跑到你的其他设备。',
+                ),
+                const _WelcomeLine(
+                  icon: Icons.lock_outline,
+                  text: '信是密封的：内容在发出前就加密，服务器只能看到密文。',
+                ),
+                const _WelcomeLine(
+                  icon: Icons.qr_code_2,
+                  text: '手机、电脑都能用，扫个码就能给新设备安个家。',
+                ),
+                const SizedBox(height: 20),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: _openSettings,
+                        child: const Text('带小汪回家'),
+                      ),
+                    ),
+                    if (_canScan) ...[
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: _scanToJoin,
+                          child: const Text('扫码加入'),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 小汪状态区：会动的小狗 + 状态文案，可收起（偏好会保存）
+  // -------------------------------------------------------------------------
+
   Widget _puppyCard(SyncService sync) {
     final collapsed = widget.settings.puppyCollapsed;
-    final canScan =
-        Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
     if (collapsed) {
       return Card(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           child: Row(
             children: [
-              PuppyImage(mood: _mood(sync), size: 48, borderRadius: 16),
-              const SizedBox(width: 12),
+              AnimatedPuppy(
+                mood: _mood(sync),
+                height: 52,
+                celebrate: _celebrate,
+              ),
+              const SizedBox(width: 8),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -187,63 +286,60 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(20),
+      clipBehavior: ui.Clip.antiAlias,
+      child: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [PuppyColors.cream, PuppyColors.tealSoft],
+          ),
+        ),
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
         child: Column(
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            // 小舞台：小汪居中表演，收起按钮在右上角。
+            Stack(
               children: [
-                PuppyImage(mood: _mood(sync), size: 120),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _statusLine(sync),
-                        style: Theme.of(context)
-                            .textTheme
-                            .titleLarge
-                            ?.copyWith(fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _statusSub(sync),
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: PuppyColors.muted,
-                            ),
-                      ),
-                    ],
+                Center(
+                  child: AnimatedPuppy(
+                    mood: _mood(sync),
+                    height: 140,
+                    celebrate: _celebrate,
                   ),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.expand_less),
-                  tooltip: '收起',
-                  onPressed: _toggleCollapsed,
+                Positioned(
+                  right: 0,
+                  top: 0,
+                  child: IconButton(
+                    icon: const Icon(Icons.expand_less),
+                    tooltip: '收起',
+                    onPressed: _toggleCollapsed,
+                  ),
                 ),
               ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _statusLine(sync),
+              textAlign: TextAlign.center,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleLarge
+                  ?.copyWith(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _statusSub(sync),
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: PuppyColors.muted,
+                  ),
             ),
             const SizedBox(height: 16),
             Row(
               children: [
-                if (sync.status == SyncStatus.unconfigured) ...[
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: _openSettings,
-                      child: const Text('带小汪回家'),
-                    ),
-                  ),
-                  if (canScan) ...[
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: _scanToJoin,
-                        child: const Text('扫码加入'),
-                      ),
-                    ),
-                  ],
-                ] else if (sync.status == SyncStatus.error) ...[
+                if (sync.status == SyncStatus.error) ...[
                   Expanded(
                     child: FilledButton.icon(
                       onPressed: _syncNow,
@@ -266,7 +362,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           : _syncNow,
                       icon: const Icon(Icons.sync),
                       label: Text(
-                        sync.status == SyncStatus.syncing ? '跑腿中…' : '同步一下',
+                        sync.status == SyncStatus.syncing
+                            ? '跑腿中…'
+                            : '让小汪跑一趟',
                       ),
                     ),
                   ),
@@ -279,19 +377,31 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// 当前剪贴板卡片。图片是拍立得样式：白边 + 下面的说明行。
+  // -------------------------------------------------------------------------
+  // 信件：当前内容和历史
+  // -------------------------------------------------------------------------
+
+  String _fromLine(Clip clip) =>
+      '寄自 ${displayDeviceName(clip.device, widget.settings.deviceName)}'
+      ' · ${formatClipTs(clip.ts)}';
+
+  /// 当前剪贴板：一封小汪正在叼着的信。图片是拍立得样式。
   Widget _currentClipBody(Clip clip) {
-    final source =
-        '来自 ${displayDeviceName(clip.device, widget.settings.deviceName)} · ${formatClipTs(clip.ts)}';
     if (!clip.isImage) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(clip.text, maxLines: 5, overflow: TextOverflow.ellipsis),
-          const SizedBox(height: 8),
-          Text(source, style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: PuppyColors.muted,
-              )),
+          Padding(
+            padding: const EdgeInsets.only(right: 56),
+            child: Text(clip.text, maxLines: 5, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            _fromLine(clip),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: PuppyColors.muted,
+                ),
+          ),
         ],
       );
     }
@@ -313,7 +423,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Image.memory(clip.thumbnail!, fit: BoxFit.cover),
                 ),
                 const SizedBox(height: 8),
-                Text('图片 · ${clip.imageLabel}'),
+                Text('一张照片 · ${clip.imageLabel}'),
               ],
             ),
           )
@@ -322,13 +432,16 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               Icon(Icons.image),
               SizedBox(width: 8),
-              Text('图片（无缩略图，点开查看大图）'),
+              Text('一张照片（无缩略图，点开查看大图）'),
             ],
           ),
-        const SizedBox(height: 8),
-        Text(source, style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: PuppyColors.muted,
-            )),
+        const SizedBox(height: 10),
+        Text(
+          _fromLine(clip),
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: PuppyColors.muted,
+              ),
+        ),
       ],
     );
   }
@@ -340,7 +453,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('图片 · ${clip.imageLabel}'),
+        title: Text('照片 · ${clip.imageLabel}'),
         content: FutureBuilder<Uint8List?>(
           future: future,
           builder: (context, snapshot) {
@@ -368,8 +481,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   await widget.sync.restoreImageFromHistory(clip);
               if (context.mounted) {
                 Navigator.of(context).pop();
+                if (err == null) setState(() => _celebrate++);
                 ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text(err ?? '已恢复到剪切板')),
+                  SnackBar(content: Text(err ?? '已复制到剪切板，汪！')),
                 );
               }
             },
@@ -380,16 +494,36 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _historyItem(Clip clip) {
-    final source =
-        '${displayDeviceName(clip.device, widget.settings.deviceName)} · ${formatClipTs(clip.ts)}';
-    return Card(
-      child: ListTile(
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        leading: clip.isImage
-            ? (clip.thumbnail != null
-                ? Container(
+  Widget _historyItem(Clip clip, {required bool isNew}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: LetterDropIn(
+        animate: isNew,
+        child: LetterCard(
+          stamp: StampBadge(isImage: clip.isImage, size: 38),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          onTap: () async {
+            if (clip.isImage) {
+              await _showImage(clip);
+              return;
+            }
+            // Restore through the service (B7/I8): writes the clipboard,
+            // updates the sync state and pushes once, so the next poll
+            // can't silently undo the tap.
+            final err = await widget.sync.restoreFromHistory(clip);
+            if (mounted) {
+              if (err == null) setState(() => _celebrate++);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(err ?? '已复制到剪切板，汪！')),
+              );
+            }
+          },
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (clip.isImage) ...[
+                if (clip.thumbnail != null)
+                  Container(
                     padding: const EdgeInsets.all(3),
                     decoration: const BoxDecoration(
                       color: Colors.white,
@@ -405,42 +539,44 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   )
-                : const Icon(Icons.image))
-            : null,
-        title: clip.isImage
-            ? const Text('图片')
-            : Text(
-                clip.text,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+                else
+                  const Icon(Icons.image, size: 40),
+                const SizedBox(width: 12),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 52),
+                      child: Text(
+                        clip.isImage ? '一张照片' : clip.text,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      clip.isImage
+                          ? '${clip.imageLabel} · ${_fromLine(clip)}'
+                          : _fromLine(clip),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: PuppyColors.muted,
+                          ),
+                    ),
+                  ],
+                ),
               ),
-        subtitle: Text(
-          clip.isImage ? '${clip.imageLabel} · $source' : source,
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: PuppyColors.muted,
-              ),
+            ],
+          ),
         ),
-        onTap: () async {
-          if (clip.isImage) {
-            await _showImage(clip);
-            return;
-          }
-          // Restore through the service (B7/I8): writes the clipboard,
-          // updates the sync state and pushes once, so the next poll
-          // can't silently undo the tap.
-          final err = await widget.sync.restoreFromHistory(clip);
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(err ?? '已恢复到剪切板')),
-            );
-          }
-        },
       ),
     );
   }
 
-  /// 历史按天分组：今天 / 昨天 / 12月4日。
+  /// 历史按天分组：今天 / 昨天 / 12月4日。新到的信播掉入动画。
   List<Widget> _historyGrouped(List<Clip> history) {
+    final seen = _seenHistoryIds;
     final groups = <DateTime, List<Clip>>{};
     for (final clip in history) {
       final parsed = DateTime.tryParse(clip.ts)?.toLocal();
@@ -465,30 +601,37 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       );
-      widgets.addAll(groups[day]!.map(_historyItem));
+      for (final clip in groups[day]!) {
+        widgets.add(
+          _historyItem(clip, isNew: seen != null && !seen.contains(clip.id)),
+        );
+      }
     }
+    // 本帧之后把当前历史都记为“见过”，下次只有真新信才掉。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _seenHistoryIds = history.map((c) => c.id).toSet();
+    });
     return widgets;
   }
 
   Widget _statusAndCurrent(SyncService sync) {
+    final current = sync.currentClip;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _puppyCard(sync),
         const SizedBox(height: 20),
-        if (sync.currentClip != null) ...[
-          Text('小汪嘴里叼着', style: Theme.of(context).textTheme.titleMedium),
+        if (current != null) ...[
+          Text('小汪正在叼着的信',
+              style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
-          Card(
-            child: InkWell(
-              borderRadius: BorderRadius.circular(24),
-              onTap: sync.currentClip!.isImage
-                  ? () => _showImage(sync.currentClip!)
-                  : null,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: _currentClipBody(sync.currentClip!),
-              ),
+          LetterDropIn(
+            key: ValueKey('current-${current.id}'),
+            child: LetterCard(
+              stamp: StampBadge(isImage: current.isImage),
+              onTap: current.isImage ? () => _showImage(current) : null,
+              child: _currentClipBody(current),
             ),
           ),
           const SizedBox(height: 8),
@@ -504,7 +647,7 @@ class _HomeScreenState extends State<HomeScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('小汪捡回来的', style: Theme.of(context).textTheme.titleMedium),
+            Text('小汪送到的信', style: Theme.of(context).textTheme.titleMedium),
             TextButton(
               onPressed: () => sync.refreshHistory(),
               child: const Text('刷新'),
@@ -513,21 +656,22 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         if (sync.history.isEmpty)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            child: Center(
-              child: Column(
-                children: [
-                  const PuppyImage(mood: PuppyMood.pixel, size: 120),
-                  const SizedBox(height: 12),
-                  Text(
-                    '小汪的嘴巴空空的——复制点东西，\n它就帮你叼去别的设备啦',
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: PuppyColors.muted,
-                        ),
-                  ),
-                ],
-              ),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              children: [
+                const SceneBanner(
+                  asset: 'assets/pup/scene-empty.webp',
+                  aspectRatio: 2,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '信箱空空的——在任意设备复制点东西，\n小汪就叼着它跑过来啦',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: PuppyColors.muted,
+                      ),
+                ),
+              ],
             ),
           )
         else
@@ -539,11 +683,12 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final sync = widget.sync;
+    final unconfigured = sync.status == SyncStatus.unconfigured;
     return Scaffold(
       appBar: AppBar(
         leading: const Padding(
-          padding: EdgeInsets.all(10),
-          child: PuppyImage(mood: PuppyMood.pixel, size: 36, borderRadius: 12),
+          padding: EdgeInsets.only(left: 12, top: 6, bottom: 6),
+          child: PuppyImage(mood: PuppyMood.idle, height: 40),
         ),
         title: const Text('ClipPup 剪贴汪'),
         actions: [
@@ -556,13 +701,27 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: LayoutBuilder(
         builder: (context, constraints) {
-          // 宽屏（桌面拉宽后）：左栏状态 + 当前内容，右栏历史。
+          if (unconfigured) {
+            // 欢迎页：居中一栏，宽屏也不拉太宽。
+            return ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 560),
+                    child: _welcomeCard(),
+                  ),
+                ),
+              ],
+            );
+          }
+          // 宽屏（桌面拉宽后）：左栏状态 + 当前信件，右栏送到的信。
           if (constraints.maxWidth >= 700) {
             return Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 SizedBox(
-                  width: 340,
+                  width: 360,
                   child: RefreshIndicator(
                     onRefresh: () async {
                       await sync.syncNow();
@@ -603,6 +762,29 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+/// 欢迎页的一行说明：小图标 + 一句话。
+class _WelcomeLine extends StatelessWidget {
+  const _WelcomeLine({required this.icon, required this.text});
+
+  final IconData icon;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 20, color: PuppyColors.teal),
+          const SizedBox(width: 10),
+          Expanded(child: Text(text)),
+        ],
       ),
     );
   }

@@ -5,13 +5,13 @@ import '../settings_store.dart';
 import '../sync_service.dart';
 import 'privacy_screen.dart';
 
-/// 安全与暗号（UI 改版，方向 1）。
+/// 安全与暗号（小狗邮差改版）。
 ///
-/// “密钥”改叫“暗号”，十六进制指纹改成四个爪印图案（同一把暗号
-/// 在所有设备上显示同一组图案，换了暗号图案就变）。隐私操作也
-/// 在这里：查看隐私政策、清空历史、注销账号。破坏性操作一次
-/// 确认说清后果；注销仍要输入昵称，但只在一个弹窗里完成，
-/// 不再两轮确认。
+/// “密钥”改叫“暗号”——信封上的火漆印章，只有你和小汪知道；
+/// 十六进制指纹改成四个爪印图案（同一把暗号在所有设备上显示
+/// 同一组图案，换了暗号图案就变）。隐私操作也在这里：查看隐私
+/// 政策、清空历史、注销账号。破坏性操作一次确认说清后果；
+/// 注销仍要输入昵称，但只在一个弹窗里完成，不再两轮确认。
 class SecurityScreen extends StatefulWidget {
   const SecurityScreen({super.key, required this.settings, required this.sync});
 
@@ -166,7 +166,15 @@ class _SecurityScreenState extends State<SecurityScreen> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Text('暗号', style: Theme.of(context).textTheme.titleMedium),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text('暗号',
+                        style: Theme.of(context).textTheme.titleMedium),
+                  ),
+                  const PuppyImage(mood: PuppyMood.idle, height: 56),
+                ],
+              ),
               const SizedBox(height: 8),
               if (sync.needsKeyPairing) ...[
                 const Text(
@@ -179,23 +187,20 @@ class _SecurityScreenState extends State<SecurityScreen> {
                   '已开启：剪贴板内容在发出前加密，服务器只能看到密文。',
                 ),
                 const SizedBox(height: 16),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text('暗号图案'),
-                        const SizedBox(height: 8),
-                        PawHashRow(kid: sync.kid),
-                        const SizedBox(height: 8),
-                        const Text(
-                          '只有你和小汪知道的暗号。同一把暗号在所有'
-                          '设备上显示同一组爪印，换了暗号图案就变。',
-                          style: TextStyle(color: PuppyColors.muted),
-                        ),
-                      ],
-                    ),
+                LetterCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('暗号图案'),
+                      const SizedBox(height: 8),
+                      PawHashRow(kid: sync.kid),
+                      const SizedBox(height: 8),
+                      const Text(
+                        '信封上的火漆印章，只有你和小汪知道。同一把暗号'
+                        '在所有设备上显示同一组爪印，换了暗号图案就变。',
+                        style: TextStyle(color: PuppyColors.muted),
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 12),

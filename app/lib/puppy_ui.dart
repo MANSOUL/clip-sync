@@ -1,12 +1,17 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
-/// ClipPup 小狗管家设计语言（UI 改版，方向 1）。
+/// ClipPup 小狗邮差设计语言（2026-12-07 改版，方向 A）。
 ///
-/// 品牌色取自小狗插画本身：奶油色皮毛、青绿底色、粉色腮红。
+/// 世界观：剪贴内容是信件和包裹，设备是地址和邮箱，小汪是跑腿的
+/// 邮差——同步就是它叼着信在设备之间来回跑。插画是专为界面画的
+/// 一套姿态（assets/pup/pose-*.webp，透明底）和场景图，不再复用
+/// 旧 icon 素材；睡觉、犯愁都有专属姿态，不用徽标凑数。
 /// 同步引擎、API、加密一律不动——这里只有表现层、排版和文案。
 
 // ---------------------------------------------------------------------------
-// 品牌色
+// 品牌色：取自插画本身——奶油皮毛、青绿邮差包、腮红粉、邮票红
 // ---------------------------------------------------------------------------
 
 class PuppyColors {
@@ -17,13 +22,17 @@ class PuppyColors {
   static const Color tealSoft = Color(0xFFE3F2EE); // 浅青绿底
   static const Color pink = Color(0xFFEF9AA8); // 腮红粉
   static const Color pinkSoft = Color(0xFFFDECEF); // 浅粉底
-  static const Color honey = Color(0xFFE9B44C); // 蜂蜜黄（爪印用）
+  static const Color honey = Color(0xFFE9B44C); // 蜂蜜黄（爪印、狗牌）
+  static const Color stampRed = Color(0xFFD96C5F); // 航空信条纹红
+  static const Color paper = Color(0xFFFFFBF2); // 信纸
+  static const Color paperEdge = Color(0xFFF0E2CC); // 信封描边
   static const Color ink = Color(0xFF43302B); // 正文：暖棕灰，不用纯黑
   static const Color muted = Color(0xFF8A7A72); // 二级文字
   static const Color danger = Color(0xFFC0392B);
 }
 
 /// 全局主题：大圆角、充足留白、胶囊形按钮、暖色文字。
+/// 目前只有浅色主题（与改版前一致），插画本身也是奶油底。
 ThemeData puppyTheme() {
   final base = ThemeData(
     useMaterial3: true,
@@ -96,7 +105,7 @@ ThemeData puppyTheme() {
 }
 
 // ---------------------------------------------------------------------------
-// 时间：统一的友好格式（改版前首页直接显示带微秒的 DateTime 和 ISO 原串）
+// 时间：统一的友好格式
 // ---------------------------------------------------------------------------
 
 String _two(int n) => n.toString().padLeft(2, '0');
@@ -172,97 +181,511 @@ String displayDeviceName(String raw, String localName) {
 }
 
 // ---------------------------------------------------------------------------
-// 小狗状态插画
+// 小狗姿态：专为界面画的一套透明底插画，每个状态都有专属姿态
 // ---------------------------------------------------------------------------
 
-/// 小狗的心情。睡觉和困惑没有专属姿态（见 PuppyImage 的说明），
-/// 用同一张脸 + 状态徽标表达，不阻塞改版。
+/// 小汪的心情 / 工作状态。
 enum PuppyMood {
-  /// 都同步好了：抱着写字夹的小狗。
+  /// 都同步好了：坐着摇尾巴。
   happy,
 
-  /// 同步中：坐纸飞机跑腿的小狗。
+  /// 同步中：叼着信跑腿。
   running,
 
-  /// 待机 / 打盹：大头照 + 月亮徽标。
+  /// 待机 / 打盹：蜷成一团睡觉。
   dozing,
 
-  /// 出问题了：大头照 + 感叹号徽标。
+  /// 出问题了：歪头犯愁。
   worried,
 
-  /// 空状态 / 未安家：像素小狗。
-  pixel,
+  /// 还没安家 / 待命：坐在邮差包旁边等活儿。
+  idle,
 }
 
-String _puppyAsset(PuppyMood mood) {
+String puppyPoseAsset(PuppyMood mood) {
   switch (mood) {
     case PuppyMood.happy:
-      return 'assets/pup/puppy-happy.webp';
+      return 'assets/pup/pose-happy.webp';
     case PuppyMood.running:
-      return 'assets/pup/puppy-running.webp';
+      return 'assets/pup/pose-running.webp';
     case PuppyMood.dozing:
+      return 'assets/pup/pose-sleeping.webp';
     case PuppyMood.worried:
-      return 'assets/pup/puppy-face.webp';
-    case PuppyMood.pixel:
-      return 'assets/pup/puppy-pixel.webp';
+      return 'assets/pup/pose-puzzled.webp';
+    case PuppyMood.idle:
+      return 'assets/pup/pose-idle.webp';
   }
 }
 
-/// 小狗插画。dozing / worried 没有专属姿态图，用同一张大头照 +
-/// 右下角的状态徽标（月亮 / 感叹号）表达；缺的姿态见 README 记录，
-/// 不阻塞本次改版。
+/// 静态小狗插画（透明底）。[height] 是显示高度，宽度按姿态比例；
+/// 给了 [width] 时在框内 contain 并靠下对齐（睡觉姿态很宽，
+/// 靠这个收进舞台里不溢出）。
 class PuppyImage extends StatelessWidget {
   const PuppyImage({
     super.key,
     required this.mood,
-    this.size = 120,
-    this.borderRadius = 24,
+    this.height = 120,
+    this.width,
   });
 
   final PuppyMood mood;
-  final double size;
-  final double borderRadius;
+  final double height;
+  final double? width;
 
   @override
   Widget build(BuildContext context) {
-    final image = ClipRRect(
-      borderRadius: BorderRadius.circular(borderRadius),
-      child: Image.asset(
-        _puppyAsset(mood),
-        width: size,
-        height: size,
-        fit: BoxFit.cover,
-      ),
+    return Image.asset(
+      puppyPoseAsset(mood),
+      height: height,
+      width: width,
+      fit: BoxFit.contain,
+      alignment: Alignment.bottomCenter,
+      errorBuilder: (_, _, _) =>
+          SizedBox(height: height, width: width ?? height),
     );
-    if (mood == PuppyMood.dozing || mood == PuppyMood.worried) {
-      return Stack(
-        children: [
-          image,
-          Positioned(
-            right: 6,
-            bottom: 6,
-            child: Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: mood == PuppyMood.worried
-                    ? PuppyColors.honey
-                    : PuppyColors.teal,
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 2),
-              ),
-              child: Icon(
-                mood == PuppyMood.worried
-                    ? Icons.priority_high
-                    : Icons.bedtime,
-                size: 18,
-                color: Colors.white,
-              ),
-            ),
-          ),
-        ],
+  }
+}
+
+/// 会动的小汪：纯代码动画（变换 + 透明度），不用视频/GIF。
+///
+/// - happy：轻轻上下浮动，每个周期末尾开心地蹦一下（挤压拉伸）。
+/// - idle：更慢的浮动 + 微微左右晃，像在等活儿。
+/// - running：快速小跑（上下颠 + 前倾晃动 + 左右穿梭），
+///   身后留下一串渐隐的爪印。
+/// - dozing：呼吸般的缓慢缩放，头顶飘出 Zzz。
+/// - worried：间歇性摇头（两阵），其余时间蔫蔫地垂着。
+///
+/// [celebrate] 每自增一次，小汪就开心蹦一次（新信送到、复制成功时用）。
+/// 系统开启“减少动态效果”时静止显示。
+class AnimatedPuppy extends StatefulWidget {
+  const AnimatedPuppy({
+    super.key,
+    required this.mood,
+    this.height = 132,
+    this.celebrate = 0,
+  });
+
+  final PuppyMood mood;
+  final double height;
+  final int celebrate;
+
+  @override
+  State<AnimatedPuppy> createState() => _AnimatedPuppyState();
+}
+
+class _AnimatedPuppyState extends State<AnimatedPuppy>
+    with TickerProviderStateMixin {
+  /// 环境动画的统一时钟：6 秒一圈，各状态从 t 派生自己的动作。
+  late final AnimationController _ambient = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 6),
+  )..repeat();
+
+  /// 庆祝蹦跳：celebrate 变化时播放一次。
+  late final AnimationController _hop = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 720),
+  );
+
+  @override
+  void didUpdateWidget(AnimatedPuppy old) {
+    super.didUpdateWidget(old);
+    if (widget.celebrate != old.celebrate) {
+      _hop.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ambient.dispose();
+    _hop.dispose();
+    super.dispose();
+  }
+
+  /// 0..1 的小蹦：先蹲（挤压）再跳起（拉伸）再落回。
+  /// 返回 (dy, scaleX, scaleY)。
+  (double, double, double) _bounce(double p, double amp) {
+    if (p <= 0 || p >= 1) return (0, 1, 1);
+    final dy = -amp * math.sin(p * math.pi);
+    final squash = math.sin(p * math.pi * 2) * 0.06;
+    return (dy, 1 - squash, 1 + squash);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final h = widget.height;
+    // 固定舞台宽度（最宽的睡觉姿态也放得下），状态切换不跳版。
+    final stageW = h * 1.45;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return SizedBox(
+        width: stageW,
+        height: h,
+        child: PuppyImage(mood: widget.mood, height: h, width: stageW),
       );
     }
-    return image;
+    return SizedBox(
+      width: stageW,
+      height: h,
+      child: AnimatedBuilder(
+        animation: Listenable.merge([_ambient, _hop]),
+        builder: (context, _) {
+          final t = _ambient.value; // 0..1，6 秒一圈
+          final mood = widget.mood;
+          var dx = 0.0, dy = 0.0, rot = 0.0, sx = 1.0, sy = 1.0;
+
+          switch (mood) {
+            case PuppyMood.happy:
+              dy = -h * 0.02 * (0.5 + 0.5 * math.sin(t * math.pi * 4));
+              // 每圈最后 1/6 蹦一下。
+              if (t > 5 / 6) {
+                final (bdy, bsx, bsy) = _bounce((t - 5 / 6) * 6, h * 0.09);
+                dy += bdy;
+                sx *= bsx;
+                sy *= bsy;
+              }
+            case PuppyMood.idle:
+              dy = -h * 0.015 * (0.5 + 0.5 * math.sin(t * math.pi * 2));
+              rot = 0.02 * math.sin(t * math.pi * 2);
+            case PuppyMood.running:
+              // 小跑：每圈颠 12 下，左右穿梭，前倾晃动。
+              dy = -h * 0.045 * (0.5 + 0.5 * math.sin(t * math.pi * 24));
+              dx = h * 0.11 * math.sin(t * math.pi * 2);
+              rot = 0.045 * math.sin(t * math.pi * 24 + 0.6);
+            case PuppyMood.dozing:
+              // 呼吸：每圈两次缓慢起伏。
+              final breath = 0.5 + 0.5 * math.sin(t * math.pi * 4);
+              sx = 1 + 0.012 * breath;
+              sy = 1 + 0.02 * breath;
+            case PuppyMood.worried:
+              // 两阵摇头，其余时间安静垂着。
+              double shake(double start) {
+                final p = (t - start) / 0.16;
+                if (p < 0 || p > 1) return 0;
+                return 0.07 * math.sin(p * math.pi * 6) * (1 - p);
+              }
+
+              rot = shake(0.05) + shake(0.55);
+              dy = h * 0.01 * (0.5 + 0.5 * math.sin(t * math.pi * 2));
+          }
+
+          // 庆祝蹦跳叠加在环境动作之上。
+          if (_hop.isAnimating || _hop.value > 0) {
+            final (hdy, hsx, hsy) = _bounce(_hop.value, h * 0.14);
+            dy += hdy;
+            sx *= hsx;
+            sy *= hsy;
+            rot += 0.05 * math.sin(_hop.value * math.pi * 2);
+          }
+
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              if (mood == PuppyMood.running) _pawTrail(t, h),
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Transform.translate(
+                  offset: Offset(dx, dy),
+                  child: Transform.rotate(
+                    angle: rot,
+                    alignment: Alignment.bottomCenter,
+                    child: Transform(
+                      alignment: Alignment.bottomCenter,
+                      transform: Matrix4.diagonal3Values(sx, sy, 1),
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 350),
+                        child: PuppyImage(
+                          key: ValueKey(mood),
+                          mood: mood,
+                          height: h,
+                          width: stageW,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (mood == PuppyMood.dozing) _zzz(t, h),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// 跑腿时身后的爪印：从左到右依次亮起再渐隐，循环往复。
+  Widget _pawTrail(double t, double h) {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: h * 0.02,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          for (var i = 0; i < 5; i++)
+            Transform.rotate(
+              angle: i.isEven ? -0.3 : 0.3,
+              child: Icon(
+                Icons.pets,
+                size: h * 0.13,
+                color: PuppyColors.honey.withValues(
+                  alpha: () {
+                    // 每只爪印在一个周期里亮一次：相位错开。
+                    final phase = (t * 2 - i / 5) % 1.0;
+                    return (phase < 0.35
+                            ? math.sin(phase / 0.35 * math.pi)
+                            : 0.0) *
+                        0.55;
+                  }(),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 睡觉时头顶飘出的 Zzz：三个 z 依次升起、变大、渐隐。
+  Widget _zzz(double t, double h) {
+    return Positioned(
+      right: h * 0.08,
+      top: 0,
+      child: SizedBox(
+        width: h * 0.5,
+        height: h * 0.55,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            for (var i = 0; i < 3; i++)
+              Builder(
+                builder: (context) {
+                  final phase = (t * 2 + i / 3) % 1.0;
+                  return Positioned(
+                    left: phase * h * 0.22,
+                    bottom: phase * h * 0.42,
+                    child: Opacity(
+                      opacity: math.sin(phase * math.pi) * 0.85,
+                      child: Text(
+                        'z',
+                        style: TextStyle(
+                          fontSize: h * (0.13 + 0.1 * phase),
+                          fontWeight: FontWeight.bold,
+                          color: PuppyColors.teal,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 信件：历史和当前内容都是小汪送的信
+// ---------------------------------------------------------------------------
+
+/// 邮票徽标：白边齿孔感 + 青绿/粉底 + 图标和字。
+/// 文字信贴青绿邮票（信封图标），图片信贴粉邮票（照片图标）。
+class StampBadge extends StatelessWidget {
+  const StampBadge({super.key, required this.isImage, this.size = 44});
+
+  final bool isImage;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = isImage ? PuppyColors.pink : PuppyColors.teal;
+    return Transform.rotate(
+      angle: 0.06,
+      child: Container(
+        width: size,
+        height: size * 1.18,
+        padding: EdgeInsets.all(size * 0.09),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: PuppyColors.paperEdge),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x14000000),
+              blurRadius: 4,
+              offset: Offset(0, 2),
+            ),
+          ],
+        ),
+        child: Container(
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(2),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                isImage ? Icons.photo_outlined : Icons.mail_outline,
+                size: size * 0.42,
+                color: color,
+              ),
+              Text(
+                isImage ? '图片' : '文字',
+                style: TextStyle(
+                  fontSize: size * 0.22,
+                  height: 1.1,
+                  color: color,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 航空信条纹：卡片顶部一条红/青绿斜纹，像航空信封的边。
+class AirmailStripe extends StatelessWidget {
+  const AirmailStripe({super.key, this.height = 7});
+
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: height,
+      width: double.infinity,
+      child: CustomPaint(painter: _AirmailPainter()),
+    );
+  }
+}
+
+class _AirmailPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    const stripeW = 16.0;
+    final colors = [PuppyColors.stampRed, Colors.white, PuppyColors.teal];
+    var i = 0;
+    for (var x = -size.height; x < size.width; x += stripeW, i++) {
+      final paint = Paint()..color = colors[i % colors.length];
+      final path = Path()
+        ..moveTo(x, size.height)
+        ..lineTo(x + size.height, 0)
+        ..lineTo(x + size.height + stripeW, 0)
+        ..lineTo(x + stripeW, size.height)
+        ..close();
+      canvas.drawPath(path, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// 一封信的卡片：信纸底 + 航空信条纹顶边 + 右上角邮票。
+/// [stamp] 为 null 时不贴邮票（比如二维码那封“邀请信”）。
+class LetterCard extends StatelessWidget {
+  const LetterCard({
+    super.key,
+    required this.child,
+    this.stamp,
+    this.onTap,
+    this.padding = const EdgeInsets.fromLTRB(16, 14, 16, 16),
+  });
+
+  final Widget child;
+
+  /// 邮票徽标（通常是 StampBadge），叠在右上角。
+  final Widget? stamp;
+  final VoidCallback? onTap;
+  final EdgeInsets padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const AirmailStripe(),
+        Padding(padding: padding, child: child),
+      ],
+    );
+    return Card(
+      color: PuppyColors.paper,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: const BorderSide(color: PuppyColors.paperEdge),
+      ),
+      child: Stack(
+        children: [
+          if (onTap != null)
+            InkWell(onTap: onTap, child: body)
+          else
+            body,
+          if (stamp != null)
+            Positioned(top: 14, right: 12, child: IgnorePointer(child: stamp)),
+        ],
+      ),
+    );
+  }
+}
+
+/// 场景图横幅：圆角裁剪的插画（欢迎、空信箱、送信到新家）。
+class SceneBanner extends StatelessWidget {
+  const SceneBanner({
+    super.key,
+    required this.asset,
+    this.aspectRatio = 16 / 9,
+  });
+
+  final String asset;
+  final double aspectRatio;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: AspectRatio(
+        aspectRatio: aspectRatio,
+        child: Image.asset(
+          asset,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) =>
+              const ColoredBox(color: PuppyColors.tealSoft),
+        ),
+      ),
+    );
+  }
+}
+
+/// 新信落入动画：从上方轻轻掉下来并回弹，像被投进信箱。
+/// 用 key 区分新旧条目——只有新出现的条目会播。
+class LetterDropIn extends StatelessWidget {
+  const LetterDropIn({super.key, required this.child, this.animate = true});
+
+  final Widget child;
+  final bool animate;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!animate || MediaQuery.disableAnimationsOf(context)) return child;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 650),
+      curve: Curves.easeOutBack,
+      builder: (context, p, child) {
+        return Opacity(
+          opacity: p.clamp(0, 1),
+          child: Transform.translate(
+            offset: Offset(0, -26 * (1 - p)),
+            child: Transform.rotate(angle: -0.02 * (1 - p), child: child),
+          ),
+        );
+      },
+      child: child,
+    );
   }
 }
 
