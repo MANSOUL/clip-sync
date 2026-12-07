@@ -61,9 +61,9 @@ class ClipboardListener {
   /// implementation — null is "no image", never an error.
   ///
   /// The format tag tells Dart how to decode the bytes: 'png' /
-  /// 'jpeg' / 'tiff' are passed straight to the image decoder,
-  /// 'dib' is Windows CF_DIB (a BMP without its file header, see
-  /// [ImageClip.dibToBmp]).
+  /// 'jpeg' / 'tiff' / 'webp' are passed straight to the image
+  /// decoder, 'dib' is Windows CF_DIB (a BMP without its file
+  /// header, see [ImageClip.dibToBmp]).
   Future<({String format, Uint8List bytes})?> readImage() async {
     try {
       final result = await _channel
@@ -82,22 +82,28 @@ class ClipboardListener {
   /// from history). Returns false when the platform cannot do it —
   /// the caller reports "写入剪切板失败" and leaves state alone.
   ///
-  /// Windows takes DIB, not PNG: the bytes are converted here
-  /// ([ImageClip.pngToDib]) and the native side only does the
-  /// clipboard set. Every other platform takes PNG as-is.
+  /// Windows gets BOTH formats in one clipboard session: the
+  /// registered "PNG" format (lossless, what browsers/modern apps
+  /// prefer) and CF_DIB (what older apps paste). The DIB is built
+  /// here ([ImageClip.pngToDib]); if that conversion fails the PNG
+  /// alone is still written. Every other platform takes PNG as-is.
   Future<bool> writeImage(Uint8List pngBytes) async {
     try {
-      var format = 'png';
-      var bytes = pngBytes;
       if (Platform.isWindows) {
         final dib = ImageClip.pngToDib(pngBytes);
-        if (dib == null) return false;
-        format = 'dib';
-        bytes = dib;
+        final ok = await _channel.invokeMethod<bool>(
+          'setClipboardImage',
+          {
+            'format': dib == null ? 'png' : 'both',
+            'data': base64.encode(pngBytes),
+            if (dib != null) 'dib': base64.encode(dib),
+          },
+        );
+        return ok == true;
       }
       final ok = await _channel.invokeMethod<bool>(
         'setClipboardImage',
-        {'format': format, 'data': base64.encode(bytes)},
+        {'format': 'png', 'data': base64.encode(pngBytes)},
       );
       return ok == true;
     } catch (_) {

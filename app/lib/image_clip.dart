@@ -77,21 +77,29 @@ class ImageClip {
 
   /// Decode + downscale + re-encode for sync. Returns null when the
   /// bytes are not a decodable image or cannot be squeezed under the
-  /// 5MB cap (the caller keeps the local clipboard untouched and
-  /// reports "图片太大，无法同步").
+  /// 5MB cap. Callers that need to tell the user WHY use
+  /// [prepareDetailed] instead — a silent null here is how clipboard
+  /// images used to vanish without a trace.
   ///
   /// The returned bytes are the exact plaintext that gets encrypted
   /// (and HMAC-fingerprinted), so both sides agree on them.
   /// Animated images sync as a still (first frame).
-  static PreparedImage? prepare(Uint8List bytes) {
+  static PreparedImage? prepare(Uint8List bytes) =>
+      prepareDetailed(bytes).image;
+
+  /// [prepare] with the failure reason: exactly one of `image` /
+  /// `problem` is non-null. `problem` is plain Chinese for the status
+  /// card.
+  static ({PreparedImage? image, String? problem}) prepareDetailed(
+      Uint8List bytes) {
     img.Image? decoded;
     try {
       decoded = img.decodeImage(bytes);
     } catch (_) {
-      return null;
+      decoded = null;
     }
     if (decoded == null || decoded.width <= 0 || decoded.height <= 0) {
-      return null;
+      return (image: null, problem: '剪贴板里的图片格式不支持，同步不了');
     }
     // Encode ladder: downscale and/or lower JPEG quality until the
     // result fits under the cap. Alpha images stay PNG (JPEG has no
@@ -108,15 +116,18 @@ class ImageClip {
       final resized = _resizeToLongEdge(decoded, edge);
       final encoded = _encode(resized, quality);
       if (encoded.length <= maxImageBytes) {
-        return PreparedImage(
-          bytes: encoded,
-          format: resized.hasAlpha ? 'png' : 'jpeg',
-          width: resized.width,
-          height: resized.height,
+        return (
+          image: PreparedImage(
+            bytes: encoded,
+            format: resized.hasAlpha ? 'png' : 'jpeg',
+            width: resized.width,
+            height: resized.height,
+          ),
+          problem: null,
         );
       }
     }
-    return null;
+    return (image: null, problem: '剪贴板里的图片太大了，同步不了');
   }
 
   /// Small preview of an already-prepared image (or any decodable
@@ -219,38 +230,58 @@ class ImageClip {
   /// Windows clipboard hands over CF_DIB bytes: a BMP without the
   /// 14-byte file header. Wrap them into a BMP the `image` package
   /// can decode. Returns null for headers this converter does not
-  /// support (compressed, or bit depths other than 24/32) — the
-  /// caller treats that as "no image", never as an error.
+  /// support (compressed, or bit depths other than 24/32).
   ///
-  /// DIB layout: BITMAPINFOHEADER (40 bytes) + optional palette +
-  /// pixels. Only BI_RGB (compression 0) is converted; the palette
-  /// (for <= 8bpp) is preserved in the file header math but the
-  /// pixels are only decodable by the package for 24/32bpp.
+  /// Real-world CF_DIB is messier than the textbook: Chrome and
+  /// friends write BI_BITFIELDS (compression 3, channel masks after
+  /// a 40-byte header) and BITMAPV4/V5 headers (108/124 bytes, masks
+  /// inside the header). Both are normalized here to a plain
+  /// 40-byte BI_RGB header + pixels, which is what the decoder
+  /// handles. Only the standard BGRA mask layout is accepted —
+  /// anything else returns null rather than decoding wrong colors.
   static Uint8List? dibToBmp(Uint8List dib) {
     if (dib.length < 40) return null;
     final view = ByteData.sublistView(dib);
     final headerSize = view.getUint32(0, Endian.little);
-    if (headerSize < 40) return null;
+    if (headerSize < 40 || headerSize > dib.length) return null;
     final bitCount = view.getUint16(14, Endian.little);
     final compression = view.getUint32(16, Endian.little);
-    if (compression != 0) return null;
     if (bitCount != 24 && bitCount != 32) return null;
-    final colorsUsed = view.getUint32(32, Endian.little);
-    final paletteBytes = bitCount <= 8
-        ? (colorsUsed == 0 ? 1 << bitCount : colorsUsed) * 4
-        : 0;
-    final fileSize = 14 + dib.length;
-    final dataOffset = 14 + 40 + paletteBytes;
+    if (compression != 0 && compression != 3) return null;
+    var pixelOffset = headerSize;
+    if (compression == 3) {
+      // Channel masks: right after a 40-byte header, or inside a
+      // V4/V5 header at offset 40 either way.
+      if (dib.length < 52) return null;
+      final rMask = view.getUint32(40, Endian.little);
+      final gMask = view.getUint32(44, Endian.little);
+      final bMask = view.getUint32(48, Endian.little);
+      if (rMask != 0x00FF0000 || gMask != 0x0000FF00 || bMask != 0x000000FF) {
+        return null;
+      }
+      if (headerSize == 40) pixelOffset = 40 + 12;
+    }
+    if (pixelOffset >= dib.length) return null;
+    final pixels = Uint8List.sublistView(dib, pixelOffset);
     final out = BytesBuilder();
-    final header = ByteData(14);
-    header.setUint8(0, 0x42); // B
-    header.setUint8(1, 0x4D); // M
-    header.setUint32(2, fileSize, Endian.little);
-    header.setUint16(6, 0, Endian.little);
-    header.setUint16(8, 0, Endian.little);
-    header.setUint32(10, dataOffset, Endian.little);
-    out.add(header.buffer.asUint8List());
-    out.add(dib);
+    final fileHeader = ByteData(14);
+    fileHeader.setUint8(0, 0x42); // B
+    fileHeader.setUint8(1, 0x4D); // M
+    fileHeader.setUint32(2, 14 + 40 + pixels.length, Endian.little);
+    fileHeader.setUint16(6, 0, Endian.little);
+    fileHeader.setUint16(8, 0, Endian.little);
+    fileHeader.setUint32(10, 14 + 40, Endian.little);
+    out.add(fileHeader.buffer.asUint8List());
+    // Normalized BITMAPINFOHEADER: copy the first 40 bytes, then fix
+    // the fields the normalization changed.
+    final info = ByteData(40);
+    info.buffer.asUint8List().setRange(0, 40, dib);
+    info.setUint32(0, 40, Endian.little); // header size
+    info.setUint32(16, 0, Endian.little); // BI_RGB
+    info.setUint32(20, pixels.length, Endian.little); // image size
+    info.setUint32(32, 0, Endian.little); // colors used (no palette)
+    out.add(info.buffer.asUint8List());
+    out.add(pixels);
     return out.toBytes();
   }
 }

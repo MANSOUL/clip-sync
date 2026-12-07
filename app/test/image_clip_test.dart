@@ -154,6 +154,71 @@ void main() {
     expect(pixel.b, 90);
   });
 
+  test('dibToBmp accepts BI_BITFIELDS with standard BGRA masks', () {
+    // What Chrome puts on the Windows clipboard: 40-byte header,
+    // compression=3, RGB masks, then 32bpp pixels.
+    final header = ByteData(40);
+    header.setUint32(0, 40, Endian.little);
+    header.setInt32(4, 2, Endian.little);
+    header.setInt32(8, 1, Endian.little);
+    header.setUint16(12, 1, Endian.little);
+    header.setUint16(14, 32, Endian.little);
+    header.setUint32(16, 3, Endian.little); // BI_BITFIELDS
+    final masks = ByteData(12);
+    masks.setUint32(0, 0x00FF0000, Endian.little);
+    masks.setUint32(4, 0x0000FF00, Endian.little);
+    masks.setUint32(8, 0x000000FF, Endian.little);
+    final pixels = Uint8List.fromList([
+      0x00, 0x00, 0xFF, 0xFF, // BGRA: red
+      0x00, 0xFF, 0x00, 0xFF, // BGRA: green
+    ]);
+    final dib = Uint8List.fromList([
+      ...header.buffer.asUint8List(),
+      ...masks.buffer.asUint8List(),
+      ...pixels,
+    ]);
+    final bmp = ImageClip.dibToBmp(dib);
+    expect(bmp, isNotNull);
+    final decoded = img.decodeImage(bmp!)!;
+    expect(decoded.width, 2);
+    expect(decoded.getPixel(0, 0).r, 255);
+    expect(decoded.getPixel(1, 0).g, 255);
+  });
+
+  test('dibToBmp accepts a BITMAPV5 header', () {
+    // 124-byte header with masks inside it at offset 40.
+    final header = ByteData(124);
+    header.setUint32(0, 124, Endian.little);
+    header.setInt32(4, 1, Endian.little);
+    header.setInt32(8, 1, Endian.little);
+    header.setUint16(12, 1, Endian.little);
+    header.setUint16(14, 32, Endian.little);
+    header.setUint32(16, 3, Endian.little); // BI_BITFIELDS
+    header.setUint32(40, 0x00FF0000, Endian.little);
+    header.setUint32(44, 0x0000FF00, Endian.little);
+    header.setUint32(48, 0x000000FF, Endian.little);
+    header.setUint32(52, 0xFF000000, Endian.little);
+    final pixels = Uint8List.fromList([0x5A, 0xC8, 0x0A, 0xFF]);
+    final dib = Uint8List.fromList(
+        [...header.buffer.asUint8List(), ...pixels]);
+    final bmp = ImageClip.dibToBmp(dib);
+    expect(bmp, isNotNull);
+    final decoded = img.decodeImage(bmp!)!;
+    expect(decoded.width, 1);
+    expect(decoded.getPixel(0, 0).r, 10);
+    expect(decoded.getPixel(0, 0).g, 200);
+    expect(decoded.getPixel(0, 0).b, 90);
+  });
+
+  test('prepareDetailed explains failures instead of silent null', () {
+    final garbage = ImageClip.prepareDetailed(Uint8List.fromList([1, 2, 3]));
+    expect(garbage.image, isNull);
+    expect(garbage.problem, contains('格式不支持'));
+    final ok = ImageClip.prepareDetailed(_testPng());
+    expect(ok.image, isNotNull);
+    expect(ok.problem, isNull);
+  });
+
   test('pngToDib returns null for garbage bytes', () {
     expect(ImageClip.pngToDib(Uint8List.fromList([5, 5, 5])), isNull);
   });

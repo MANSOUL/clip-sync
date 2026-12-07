@@ -1352,5 +1352,120 @@ void main() {
       expect(sync.history.first.isImage, isTrue);
       expect(sync.history.first.thumbnail, isNotNull);
     });
+
+    // ---- Clipboard-image gate (empty/unchanged text must not block
+    // the image check; this is why images never synced in real use)
+
+    test('empty text + image pushes the image', () async {
+      final key = testKey();
+      clipboard.text = '';
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedImages, isEmpty);
+      // Image-only clipboard, reported as empty text (the common
+      // platform behaviour that used to skip the image entirely).
+      fakeImageBytes = testImagePng();
+      await sync.syncNow();
+      expect(api.pushedImages, hasLength(1));
+      expect(api.pushedV2, isEmpty);
+      // Dedup: same image again is not re-pushed.
+      await sync.syncNow();
+      expect(api.pushedImages, hasLength(1));
+    });
+
+    test('unchanged text + new image pushes the image, no ping-pong',
+        () async {
+      final key = testKey();
+      clipboard.text = 'hello';
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedV2, hasLength(1));
+      // Browser "copy image": same companion text, new image.
+      fakeImageBytes = testImagePng();
+      await sync.syncNow();
+      expect(api.pushedImages, hasLength(1));
+      expect(api.pushedV2, hasLength(1));
+      // Neither side looks "changed" again afterwards.
+      await sync.syncNow();
+      expect(api.pushedImages, hasLength(1));
+      expect(api.pushedV2, hasLength(1));
+    });
+
+    test('adopt pushes image next to already-synced text', () async {
+      final key = testKey();
+      clipboard.text = 'hello';
+      fakeImageBytes = testImagePng();
+      final sync = SyncService(
+          settingsWithKey(key,
+              lastHash: CryptoVault.fingerprint(key, 'hello')),
+          api: api);
+      await sync.adoptServerState();
+      expect(api.pushedImages, hasLength(1));
+      expect(api.pushedV2, isEmpty);
+    });
+
+    test('changed text + image pushes text only, image stays seen',
+        () async {
+      final key = testKey();
+      clipboard.text = 'hello';
+      fakeImageBytes = testImagePng();
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      expect(api.pushedV2, hasLength(1));
+      expect(api.pushedImages, isEmpty);
+      // The companion image does not sneak in on the next round.
+      await sync.syncNow();
+      expect(api.pushedImages, isEmpty);
+      expect(api.pushedV2, hasLength(1));
+      // Copying a different image (same text) does sync it.
+      fakeImageBytes = testImagePng(width: 121);
+      await sync.syncNow();
+      expect(api.pushedImages, hasLength(1));
+    });
+
+    test('empty clipboard pushes nothing and stays quiet', () async {
+      final key = testKey();
+      clipboard.text = '';
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      await sync.syncNow();
+      expect(api.pushedImages, isEmpty);
+      expect(api.pushedV2, isEmpty);
+      expect(sync.statusMessage, '');
+    });
+
+    test('unusable clipboard image explains itself in the status',
+        () async {
+      final key = testKey();
+      clipboard.text = '';
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      fakeImageBytes = Uint8List.fromList([1, 2, 3, 4]);
+      await sync.syncNow();
+      expect(api.pushedImages, isEmpty);
+      expect(sync.statusMessage, contains('格式不支持'));
+      // The explanation survives the next round instead of
+      // flickering off.
+      await sync.syncNow();
+      expect(sync.statusMessage, contains('格式不支持'));
+    });
+
+    test('poll does not clobber an unsynced local image', () async {
+      final key = testKey();
+      clipboard.text = '';
+      final sync = SyncService(settingsWithKey(key), api: api);
+      await sync.adoptServerState();
+      // Local image that cannot push right now + newer server text.
+      fakeImageBytes = testImagePng();
+      api.pushImageError = ApiException(500, 'boom');
+      await seedV2('from other device', key);
+      await sync.syncNow();
+      expect(clipboard.written, isEmpty);
+      expect(clipboard.text, '');
+      // Once pushes work again the local image syncs.
+      api.pushImageError = null;
+      await sync.syncNow();
+      expect(api.pushedImages, hasLength(1));
+    });
   });
 }

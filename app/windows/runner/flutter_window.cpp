@@ -67,49 +67,95 @@ bool Base64Decode(const std::string& in, std::vector<uint8_t>* out) {
   return true;
 }
 
-// Read the clipboard image as CF_DIB bytes (a BMP without the file
-// header). Returns a null EncodableValue when there is no image.
+// The registered "PNG" clipboard format: what browsers and modern
+// apps put on the clipboard for copied images (lossless, alpha
+// intact). Some apps set ONLY this — no CF_DIB is synthesized from
+// it — so reading CF_DIB alone misses those images entirely.
+UINT PngClipboardFormat() {
+  static UINT format = RegisterClipboardFormatW(L"PNG");
+  return format;
+}
+
+// Copy one clipboard format's bytes out. Clipboard must be open.
+// Returns false when the format is absent or unreadable.
+bool ReadClipboardFormatBytes(UINT format, std::vector<uint8_t>* out) {
+  HANDLE handle = GetClipboardData(format);
+  if (!handle) return false;
+  SIZE_T size = GlobalSize(handle);
+  const void* locked = GlobalLock(handle);
+  if (!locked || size == 0) {
+    if (locked) GlobalUnlock(handle);
+    return false;
+  }
+  const uint8_t* begin = static_cast<const uint8_t*>(locked);
+  out->assign(begin, begin + size);
+  GlobalUnlock(handle);
+  return true;
+}
+
+// Read the clipboard image, preferring the registered "PNG" format
+// (lossless) and falling back to CF_DIB (a BMP without the file
+// header; Dart converts it). Returns a null EncodableValue when
+// there is no image.
 flutter::EncodableValue GetClipboardImage(HWND hwnd) {
   flutter::EncodableValue result;
   if (!OpenClipboard(hwnd)) return result;
-  HANDLE handle = GetClipboardData(CF_DIB);
-  if (handle) {
-    SIZE_T size = GlobalSize(handle);
-    const void* locked = GlobalLock(handle);
-    if (locked && size > 0) {
-      flutter::EncodableMap map;
-      map[flutter::EncodableValue("format")] =
-          flutter::EncodableValue("dib");
-      map[flutter::EncodableValue("data")] = flutter::EncodableValue(
-          Base64Encode(static_cast<const uint8_t*>(locked), size));
-      result = flutter::EncodableValue(map);
-    }
-    if (locked) GlobalUnlock(handle);
+  std::vector<uint8_t> bytes;
+  const char* format = nullptr;
+  if (ReadClipboardFormatBytes(PngClipboardFormat(), &bytes)) {
+    format = "png";
+  } else if (ReadClipboardFormatBytes(CF_DIB, &bytes)) {
+    format = "dib";
+  }
+  if (format) {
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("format")] =
+        flutter::EncodableValue(format);
+    map[flutter::EncodableValue("data")] = flutter::EncodableValue(
+        Base64Encode(bytes.data(), bytes.size()));
+    result = flutter::EncodableValue(map);
   }
   CloseClipboard();
   return result;
 }
 
-// Write DIB bytes to the clipboard (built by Dart from PNG, see
-// image_clip.dart pngToDib). On success the system owns the handle.
-bool SetClipboardDib(HWND hwnd, const std::vector<uint8_t>& dib) {
-  if (dib.empty() || !OpenClipboard(hwnd)) return false;
-  EmptyClipboard();
-  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, dib.size());
-  if (!handle) {
-    CloseClipboard();
-    return false;
-  }
+// Set one clipboard format from bytes. Clipboard must be open and
+// already emptied. On success the system owns the handle.
+bool SetClipboardFormatBytes(UINT format,
+                             const std::vector<uint8_t>& bytes) {
+  if (bytes.empty()) return false;
+  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+  if (!handle) return false;
   void* locked = GlobalLock(handle);
   if (!locked) {
     GlobalFree(handle);
-    CloseClipboard();
     return false;
   }
-  memcpy(locked, dib.data(), dib.size());
+  memcpy(locked, bytes.data(), bytes.size());
   GlobalUnlock(handle);
-  bool ok = SetClipboardData(CF_DIB, handle) != nullptr;
-  if (!ok) GlobalFree(handle);
+  if (!SetClipboardData(format, handle)) {
+    GlobalFree(handle);
+    return false;
+  }
+  return true;
+}
+
+// Write an image to the clipboard as both "PNG" (modern apps,
+// lossless) and CF_DIB (older apps) in one session, so pasting
+// works everywhere. Either may be empty; success means at least
+// one format landed.
+bool SetClipboardImage(HWND hwnd, const std::vector<uint8_t>& png,
+                       const std::vector<uint8_t>& dib) {
+  if (png.empty() && dib.empty()) return false;
+  if (!OpenClipboard(hwnd)) return false;
+  EmptyClipboard();
+  bool ok = false;
+  if (!png.empty()) {
+    ok = SetClipboardFormatBytes(PngClipboardFormat(), png) || ok;
+  }
+  if (!dib.empty()) {
+    ok = SetClipboardFormatBytes(CF_DIB, dib) || ok;
+  }
   CloseClipboard();
   return ok;
 }
@@ -162,30 +208,39 @@ bool FlutterWindow::OnCreate() {
           }
           result->Success();
         } else if (call.method_name() == "getClipboardImage") {
-          // Phase 5: raw CF_DIB bytes (base64); Dart converts DIB to
-          // BMP and decodes it (image_clip.dart).
+          // Phase 5: "PNG" format bytes preferred, CF_DIB fallback
+          // (base64); Dart decodes/normalizes (image_clip.dart).
           result->Success(GetClipboardImage(GetHandle()));
         } else if (call.method_name() == "setClipboardImage") {
-          // Phase 5: Dart hands over DIB bytes (base64, converted from
-          // PNG in image_clip.dart); write them as CF_DIB.
+          // Phase 5: Dart hands over PNG bytes in "data" and,
+          // on Windows, DIB bytes (converted from the PNG in
+          // image_clip.dart) in "dib". Write both formats so any
+          // app can paste. format "dib" with DIB in "data" is the
+          // pre-PNG contract, still accepted.
           bool ok = false;
           const auto* args =
               std::get_if<flutter::EncodableMap>(call.arguments());
           if (args) {
-            auto data_it = args->find(flutter::EncodableValue("data"));
-            auto fmt_it = args->find(flutter::EncodableValue("format"));
-            if (data_it != args->end() && fmt_it != args->end()) {
-              const auto* data =
-                  std::get_if<std::string>(&data_it->second);
-              const auto* format =
-                  std::get_if<std::string>(&fmt_it->second);
-              if (data && format && *format == "dib") {
-                std::vector<uint8_t> dib;
-                if (Base64Decode(*data, &dib)) {
-                  ok = SetClipboardDib(GetHandle(), dib);
-                }
+            auto get_string = [&args](const char* key)
+                -> const std::string* {
+              auto it = args->find(flutter::EncodableValue(key));
+              if (it == args->end()) return nullptr;
+              return std::get_if<std::string>(&it->second);
+            };
+            const std::string* format = get_string("format");
+            const std::string* data = get_string("data");
+            const std::string* dib_data = get_string("dib");
+            std::vector<uint8_t> png;
+            std::vector<uint8_t> dib;
+            if (format && data) {
+              if (*format == "png" || *format == "both") {
+                Base64Decode(*data, &png);
+              } else if (*format == "dib") {
+                Base64Decode(*data, &dib);
               }
             }
+            if (dib_data) Base64Decode(*dib_data, &dib);
+            ok = SetClipboardImage(GetHandle(), png, dib);
           }
           result->Success(flutter::EncodableValue(ok));
         } else {

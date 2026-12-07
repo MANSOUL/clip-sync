@@ -135,25 +135,46 @@ class MainActivity : FlutterActivity() {
     }
   }
 
-  /// Foreground clipboard image (Phase 5): the primary clip's URI,
-  /// read through the ContentResolver. Null when the clipboard holds
-  /// no image. The format tag is a label only — Dart decodes by
-  /// content (only 'dib' changes the decoding path).
+  /// Foreground clipboard image (Phase 5): the first clip item whose
+  /// URI actually holds an image, read through the ContentResolver.
+  /// Null when the clipboard holds no image. (Android 10+ only lets
+  /// the foreground app read the clipboard at all; background reads
+  /// return nothing, which is expected — sync runs foreground.)
+  /// The format tag is a label only — Dart decodes by content
+  /// (only 'dib' changes the decoding path).
   private fun readClipboardImage(): Map<String, String>? {
     val clipboard =
       getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    val uri = clipboard.primaryClip?.getItemAt(0)?.uri ?: return null
-    val bytes = readUriBytes(uri) ?: return null
-    val mime = contentResolver.getType(uri) ?: ""
-    val format = when {
-      mime.contains("jpeg") || mime.contains("jpg") -> "jpeg"
-      mime.contains("webp") -> "webp"
-      else -> "png"
+    val clip = clipboard.primaryClip ?: return null
+    // Cheap gate first: if the clip description advertises no image
+    // MIME type, don't touch any URI (a copied file/document URI
+    // must not be read as an "image").
+    val description = clip.description
+    var advertisesImage = false
+    for (i in 0 until description.mimeTypeCount) {
+      if (description.getMimeType(i).startsWith("image/")) {
+        advertisesImage = true
+        break
+      }
     }
-    return mapOf(
-      "format" to format,
-      "data" to Base64.encodeToString(bytes, Base64.NO_WRAP),
-    )
+    if (!advertisesImage) return null
+    for (i in 0 until clip.itemCount) {
+      val uri = clip.getItemAt(i).uri ?: continue
+      val mime = contentResolver.getType(uri) ?: continue
+      if (!mime.startsWith("image/")) continue
+      val bytes = readUriBytes(uri) ?: continue
+      val format = when {
+        mime.contains("jpeg") || mime.contains("jpg") -> "jpeg"
+        mime.contains("webp") -> "webp"
+        mime.contains("gif") -> "gif"
+        else -> "png"
+      }
+      return mapOf(
+        "format" to format,
+        "data" to Base64.encodeToString(bytes, Base64.NO_WRAP),
+      )
+    }
+    return null
   }
 
   /// Write a PNG image to the clipboard (Phase 5, restoring an image
@@ -168,7 +189,9 @@ class MainActivity : FlutterActivity() {
     }
     return try {
       val dir = File(cacheDir, "shared_images").apply { mkdirs() }
-      val file = File(dir, "clip.png")
+      // Unique name per write: reusing one file lets a pasting app
+      // serve its cached copy of the previous image.
+      val file = File(dir, "clip-${System.currentTimeMillis()}.png")
       file.writeBytes(bytes)
       val uri = FileProvider.getUriForFile(
         this, "${applicationContext.packageName}.fileprovider", file)

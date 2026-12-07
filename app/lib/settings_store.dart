@@ -38,6 +38,8 @@ class SettingsStore {
   static const _kUserId = 'user_id';
   static const _kUserName = 'user_name';
   static const _kLastHash = 'last_sync_hash';
+  static const _kLastTextHash = 'last_text_hash';
+  static const _kLastImageHash = 'last_image_hash';
   static const _kToken = 'clip_sync_token';
   static const _kDeviceId = 'device_id';
   static const _kMasterKey = 'clip_master_key';
@@ -74,6 +76,14 @@ class SettingsStore {
   /// (B1/B2: without it, startup cannot know whether to push or pull).
   /// '' means "no synced state known yet".
   String lastHash = '';
+
+  /// Fingerprint of the last text this device pushed or adopted, and
+  /// of the last image. Tracked separately from [lastHash] because a
+  /// clipboard can hold text AND an image at once (browser "copy
+  /// image" adds URL text): with a single hash the two would take
+  /// turns looking "changed" and ping-pong pushes forever.
+  String lastTextHash = '';
+  String lastImageHash = '';
   bool autoSync = true;
 
   /// Devices this device joined from by scanning their QR code, most
@@ -129,6 +139,12 @@ class SettingsStore {
     userId = prefs.getString(_kUserId) ?? '';
     userName = prefs.getString(_kUserName) ?? '';
     lastHash = prefs.getString(_kLastHash) ?? '';
+    // Upgrade path: installs from before per-type hashes seed both
+    // from lastHash. Whichever type it really was matches; the other
+    // simply never equals a real fingerprint, so at most one extra
+    // push happens after upgrading.
+    lastTextHash = prefs.getString(_kLastTextHash) ?? lastHash;
+    lastImageHash = prefs.getString(_kLastImageHash) ?? lastHash;
     autoSync = prefs.getBool(_kAutoSync) ?? true;
     puppyCollapsed = prefs.getBool(_kPuppyCollapsed) ?? false;
     deviceNamed = prefs.getBool(_kDeviceNamed) ?? false;
@@ -183,6 +199,8 @@ class SettingsStore {
     await prefs.setString(_kUserId, userId.trim());
     await prefs.setString(_kUserName, userName.trim());
     await prefs.setString(_kLastHash, lastHash);
+    await prefs.setString(_kLastTextHash, lastTextHash);
+    await prefs.setString(_kLastImageHash, lastImageHash);
     await prefs.setBool(_kAutoSync, autoSync);
     await prefs.setBool(_kPuppyCollapsed, puppyCollapsed);
     await prefs.setBool(_kDeviceNamed, deviceNamed);
@@ -198,11 +216,14 @@ class SettingsStore {
     }
   }
 
-  /// Persist only the sync hash (called on every successful push/pull so
-  /// a restart never has to guess whether local text is new).
+  /// Persist only the sync hashes (called on every successful
+  /// push/pull so a restart never has to guess whether local content
+  /// is new).
   Future<void> saveLastHash() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kLastHash, lastHash);
+    await prefs.setString(_kLastTextHash, lastTextHash);
+    await prefs.setString(_kLastImageHash, lastImageHash);
   }
 
   bool get isConfigured => token.isNotEmpty && serverUrl.isNotEmpty;

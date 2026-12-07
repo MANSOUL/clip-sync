@@ -37,6 +37,14 @@ class SyncService extends ChangeNotifier {
         _listener = listener ?? ClipboardListener(),
         _vault = vault ?? CryptoVault() {
     _lastHash = settings.lastHash;
+    // Seed per-type hashes from the single hash when they were
+    // never persisted (upgrade from before per-type tracking; see
+    // SettingsStore.load). Seeding the "wrong" type is harmless: a
+    // text fingerprint never equals an image fingerprint.
+    _lastTextHash =
+        settings.lastTextHash.isEmpty ? _lastHash : settings.lastTextHash;
+    _lastImageHash =
+        settings.lastImageHash.isEmpty ? _lastHash : settings.lastImageHash;
     _masterKey = CryptoVault.keyFromBase64(settings.masterKeyBase64);
   }
 
@@ -59,6 +67,15 @@ class SyncService extends ChangeNotifier {
   DateTime? lastSyncAt;
 
   String _lastHash = '';
+
+  /// Per-type fingerprints of the last text / image this device
+  /// pushed or adopted (persisted in settings). A clipboard can hold
+  /// both at once (browser "copy image" adds URL text), so push
+  /// decisions compare each type against its own hash — comparing
+  /// both against the single [_lastHash] would ping-pong: push text,
+  /// image looks changed, push image, text looks changed, forever.
+  String _lastTextHash = '';
+  String _lastImageHash = '';
   Timer? _localTimer;
   int _tick = 0;
   bool _busy = false;
@@ -70,6 +87,25 @@ class SyncService extends ChangeNotifier {
   /// there. Manual sync and adopt always check.
   bool _clipboardChanged = false;
   DateTime? _lastImageCheckAt;
+
+  /// Why the clipboard image cannot sync right now (too big, format
+  /// unsupported, no key), in plain Chinese for the status card.
+  /// Cached between throttled image checks so the message does not
+  /// flicker off on the next poll; cleared when the image syncs,
+  /// leaves the clipboard, or text takes over. Null = no problem.
+  String? _imageProblem;
+
+  /// Changed text just won over a companion image (text-wins rule)
+  /// but the image check was throttled, so the image has not been
+  /// marked seen yet. The next image check records its fingerprint
+  /// without pushing — otherwise it would sync one round later and
+  /// "text wins" would only mean "text first". Only applies while
+  /// that same text is still on the clipboard and no new copy has
+  /// happened since (tracked by [_clipboardSeq]): copying a
+  /// different image afterwards syncs normally.
+  bool _suppressCompanionImage = false;
+  int _clipboardSeq = 0;
+  int _suppressImageSeq = -1;
 
   /// Phase 5: after a failed image fetch (network), wait 10s before
   /// retrying so a failing 5MB download is not retried every poll.
@@ -164,10 +200,40 @@ class SyncService extends ChangeNotifier {
     return '同步失败，请稍后重试';
   }
 
+  void _persistHashes() {
+    settings.lastHash = _lastHash;
+    settings.lastTextHash = _lastTextHash;
+    settings.lastImageHash = _lastImageHash;
+    unawaited(settings.saveLastHash());
+  }
+
+  /// Record the server's latest hash without claiming the local
+  /// clipboard holds it (unreadable clip, clobber protection, …).
   void _setLastHash(String hash) {
     _lastHash = hash;
-    settings.lastHash = hash;
-    unawaited(settings.saveLastHash());
+    _persistHashes();
+  }
+
+  /// This device now holds / pushed this text: it is the synced
+  /// state for both the server-latest and the text fingerprint.
+  void _recordSyncedText(String hash) {
+    _lastHash = hash;
+    _lastTextHash = hash;
+    _persistHashes();
+  }
+
+  /// Image twin of [_recordSyncedText].
+  void _recordSyncedImage(String hash) {
+    _lastHash = hash;
+    _lastImageHash = hash;
+    _persistHashes();
+  }
+
+  void _clearAllHashes() {
+    _lastHash = '';
+    _lastTextHash = '';
+    _lastImageHash = '';
+    _persistHashes();
   }
 
   void _recordSuccess() {
@@ -225,21 +291,37 @@ class SyncService extends ChangeNotifier {
   /// is needed.
   Future<void> _translateLastHash(Uint8List newKey,
       {Clip? serverLatest}) async {
-    if (_lastHash.isEmpty) return;
+    if (_lastHash.isEmpty && _lastTextHash.isEmpty) return;
+    // Whichever of _lastHash / _lastTextHash held the old-scheme
+    // fingerprint gets the new one. (_lastImageHash needs no
+    // translation: images only ever sync under a key, so it is
+    // already an HMAC fingerprint or empty.)
+    void apply(String oldHash, String newHash) {
+      if (_lastHash == oldHash) _lastHash = newHash;
+      if (_lastTextHash == oldHash) _lastTextHash = newHash;
+      _persistHashes();
+    }
+
     if (serverLatest != null &&
         serverLatest.version != 2 &&
-        serverLatest.hash == _lastHash &&
-        serverLatest.text.isNotEmpty) {
-      _setLastHash(CryptoVault.fingerprint(newKey, serverLatest.text));
+        serverLatest.text.isNotEmpty &&
+        (serverLatest.hash == _lastHash ||
+            serverLatest.hash == _lastTextHash)) {
+      apply(serverLatest.hash,
+          CryptoVault.fingerprint(newKey, serverLatest.text));
       return;
     }
     final local = await _readClipboard();
     if (local == null || local.isEmpty) return;
-    final matches = hashOf(local) == _lastHash ||
-        (_masterKey != null &&
-            CryptoVault.fingerprint(_masterKey!, local) == _lastHash);
-    if (matches) {
-      _setLastHash(CryptoVault.fingerprint(newKey, local));
+    for (final oldHash in {_lastHash, _lastTextHash}) {
+      if (oldHash.isEmpty) continue;
+      final matches = hashOf(local) == oldHash ||
+          (_masterKey != null &&
+              CryptoVault.fingerprint(_masterKey!, local) == oldHash);
+      if (matches) {
+        apply(oldHash, CryptoVault.fingerprint(newKey, local));
+        return;
+      }
     }
   }
 
@@ -341,7 +423,7 @@ class SyncService extends ChangeNotifier {
     }
     // Migrated: local state now tracks the new current (newest first).
     final newest = envelopes.first;
-    _setLastHash(newest['hash'] as String);
+    _recordSyncedText(newest['hash'] as String);
     currentClip = Clip(
       id: '',
       hash: newest['hash'] as String,
@@ -366,9 +448,10 @@ class SyncService extends ChangeNotifier {
       final key = await _vault.generateKey();
       await _storeKey(key);
       _needsKeyPairing = false;
-      _lastHash = '';
-      settings.lastHash = '';
-      await settings.saveLastHash();
+      // Fingerprints under the old key are meaningless now.
+      _clearAllHashes();
+      _imageProblem = null;
+      _suppressCompanionImage = false;
       currentClip = null;
       history = [];
       _serverKnown = false;
@@ -465,9 +548,10 @@ class SyncService extends ChangeNotifier {
   /// deleted count, or null on failure (statusMessage carries the
   /// reason). Local state is only touched on success.
   ///
-  /// No re-push hazard: the local clipboard text (if any) still
-  /// matches _lastHash after the clear, so the next tick sees no
-  /// change and stays quiet — the cleared content is not pushed back.
+  /// No re-push hazard: the local clipboard content (if any) still
+  /// matches the per-type hashes after the clear, so the next tick
+  /// sees no change and stays quiet — the cleared content is not
+  /// pushed back.
   Future<int?> clearHistory() async {
     if (!settings.isConfigured) return null;
     try {
@@ -639,19 +723,27 @@ class SyncService extends ChangeNotifier {
   /// Write a server image to the local clipboard (Phase 5): fetch the
   /// full bytes, skip when the clipboard already holds this image,
   /// otherwise write it as PNG. Returns one of the _imageAdopt*
-  /// codes above.
+  /// codes above. Callers are responsible for clobber protection
+  /// (unsynced local content) before calling this.
   Future<int> _adoptImage(Clip clip) async {
     final bytes = await _fetchImageBytes(clip);
     if (bytes == null) return _imageAdoptFailed;
-    final localImage = await _readClipboardImage();
-    if (localImage != null &&
-        _fingerprintOfBytes(localImage.bytes) == clip.hash) {
+    final local = await _readClipboardImage();
+    if (local.image != null &&
+        _fingerprintOfBytes(local.image!.bytes) == clip.hash) {
       return _imageAdoptAlreadyThere;
     }
     final png = ImageClip.toPng(bytes);
     if (png == null) return _imageAdoptFailed;
     final ok = await _listener.writeImage(png);
-    return ok ? _imageAdoptWrote : _imageAdoptFailed;
+    if (!ok) return _imageAdoptFailed;
+    // The clipboard now holds only this image: any companion text
+    // is gone, so its fingerprint no longer describes local state.
+    _lastTextHash = '';
+    _imageProblem = null;
+    _suppressCompanionImage = false;
+    _persistHashes();
+    return _imageAdoptWrote;
   }
 
   /// Dedup fingerprint of image bytes: HMAC(key, bytes) when
@@ -661,20 +753,48 @@ class SyncService extends ChangeNotifier {
       ? sha256.convert(bytes).toString()
       : CryptoVault.fingerprintBytes(_masterKey!, bytes);
 
+  /// Raw clipboard bytes above this are refused without decoding —
+  /// a sanity bound so a giant DIB cannot churn the isolate. Normal
+  /// screenshots are far below it (a 4K DIB is ~33MB).
+  static const int maxRawImageBytes = 64 * 1024 * 1024;
+
   /// Read an image from the local clipboard and normalize it for sync
-  /// (Phase 5). Returns null when the clipboard holds no usable image.
+  /// (Phase 5). Three outcomes, never conflated:
+  /// - `image` non-null: usable, ready to push/compare.
+  /// - `problem` non-null: an image IS on the clipboard but cannot
+  ///   sync (too big / format unsupported) — the caller surfaces
+  ///   this in the status card and must not clobber the clipboard.
+  /// - both null: no image on the clipboard.
   /// The native side only hands over raw bytes + a format tag; DIB
   /// (Windows) is converted here, everything else decodes directly.
-  Future<PreparedImage?> _readClipboardImage() async {
+  Future<({PreparedImage? image, String? problem})>
+      _readClipboardImage() async {
     final raw = await _listener.readImage();
-    if (raw == null) return null;
+    if (raw == null) return (image: null, problem: null);
+    if (raw.bytes.length > maxRawImageBytes) {
+      return (image: null, problem: '剪贴板里的图片太大了，同步不了');
+    }
     Uint8List bytes = raw.bytes;
     if (raw.format == 'dib') {
       final bmp = ImageClip.dibToBmp(bytes);
-      if (bmp == null) return null;
+      if (bmp == null) {
+        return (image: null, problem: '剪贴板里的图片格式不支持，同步不了');
+      }
       bytes = bmp;
     }
-    return ImageClip.prepare(bytes);
+    return ImageClip.prepareDetailed(bytes);
+  }
+
+  /// True when the clipboard holds an image that has not synced yet
+  /// (or cannot sync): writing server content over it would destroy
+  /// unsynced local content (B1). [local] is a fresh
+  /// [_readClipboardImage] result.
+  bool _hasUnsyncedLocalImage(
+      ({PreparedImage? image, String? problem}) local) {
+    if (local.problem != null) return true;
+    final image = local.image;
+    if (image == null) return false;
+    return _fingerprintOfBytes(image.bytes) != _lastImageHash;
   }
 
   /// Whether the clipboard image is due for a check (Phase 5): always
@@ -721,14 +841,18 @@ class SyncService extends ChangeNotifier {
       size: image.bytes.length,
       thumb: thumbCipher,
     );
-    _setLastHash(clip.hash);
+    _recordSyncedImage(clip.hash);
+    _imageProblem = null;
     currentClip = clip.copyWith(thumbnail: thumbBytes);
   }
 
   /// null = no usable text: clipboard empty, holds an image/file, or the
   /// read failed (e.g. Windows clipboard locked by another app).
-  /// '' = genuinely empty text. Callers must skip writes/pushes on null —
-  /// never treat a failed or non-text read as empty (B1).
+  /// '' = empty text — which is also what several platforms report
+  /// when the clipboard holds ONLY an image, so '' must never be
+  /// read as "nothing on the clipboard" (that assumption is why
+  /// clipboard images never synced). Callers check for an image
+  /// whenever text is null, empty, or unchanged.
   Future<String?> _readClipboard() async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
@@ -741,6 +865,27 @@ class SyncService extends ChangeNotifier {
 
   Future<void> _writeClipboard(String text) async {
     await Clipboard.setData(ClipboardData(text: text));
+    // Writing text replaces the whole clipboard: any companion
+    // image is gone, so its fingerprint no longer describes local
+    // state (re-copying that image later must sync it again).
+    _lastImageHash = '';
+    _imageProblem = null;
+    _suppressCompanionImage = false;
+    _persistHashes();
+  }
+
+  /// Text just won over a companion clipboard image (text-wins
+  /// rule): record the image fingerprint as seen so it does not
+  /// sync one round later when the text reads as "unchanged".
+  Future<void> _markCompanionImageSeen() async {
+    final local = await _readClipboardImage();
+    final image = local.image;
+    if (image != null) {
+      _lastImageHash = _fingerprintOfBytes(image.bytes);
+      _persistHashes();
+    }
+    _imageProblem = null;
+    _suppressCompanionImage = false;
   }
 
   /// First contact after start (or after a token change): reconcile local
@@ -763,7 +908,7 @@ class SyncService extends ChangeNotifier {
       var oversize = false;
       if (local != null &&
           local.isNotEmpty &&
-          (_lastHash.isEmpty || _fingerprintOf(local) != _lastHash)) {
+          _fingerprintOf(local) != _lastTextHash) {
         if (local.length > maxTextChars) {
           // Can't sync it (server would 413); keep it in the clipboard
           // and fall through to adopt the server state below.
@@ -771,26 +916,41 @@ class SyncService extends ChangeNotifier {
           statusMessage = '这条内容太大了，同步不了';
         } else {
           await _pushText(local);
+          await _markCompanionImageSeen();
           status = SyncStatus.ok;
           statusMessage = '';
           lastSyncAt = DateTime.now();
           return true;
         }
       }
-      if ((local == null || local.isEmpty) && _masterKey != null) {
-        // No text on the clipboard: maybe a screenshot. Push it when
-        // it is new (Phase 5) — images never sync without encryption.
-        final image = await _readClipboardImage();
+      // Text is absent, empty, or unchanged: maybe a screenshot is
+      // sitting next to it (or alone — several platforms report an
+      // image-only clipboard as empty text). Push a new image;
+      // images never sync without encryption.
+      ({PreparedImage? image, String? problem}) localImage =
+          (image: null, problem: null);
+      if (!oversize) {
+        localImage = await _readClipboardImage();
+        final image = localImage.image;
         if (image != null &&
-            (_lastHash.isEmpty ||
-                _fingerprintOfBytes(image.bytes) != _lastHash)) {
-          await _pushImage(image);
-          status = SyncStatus.ok;
-          statusMessage = '';
-          lastSyncAt = DateTime.now();
-          return true;
+            _fingerprintOfBytes(image.bytes) != _lastImageHash) {
+          if (_masterKey != null) {
+            await _pushImage(image);
+            status = SyncStatus.ok;
+            statusMessage = '';
+            lastSyncAt = DateTime.now();
+            return true;
+          }
+          localImage = (
+            image: image,
+            problem: '图片需要加密密钥才能同步，请先扫码配对'
+          );
         }
+        _imageProblem = localImage.problem;
       }
+      // An unsynced (or unsyncable) local image must not be
+      // overwritten by server content (B1).
+      final protectLocalImage = _hasUnsyncedLocalImage(localImage);
       if (serverClip != null) {
         final readable = await _readableClip(serverClip);
         if (readable == null) {
@@ -807,14 +967,15 @@ class SyncService extends ChangeNotifier {
           // A failed fetch leaves _lastHash alone so the next round
           // retries instead of skipping the image forever.
           final canOverwrite = !oversize &&
+              !protectLocalImage &&
               (local == null ||
                   local.isEmpty ||
-                  _fingerprintOf(local) == _lastHash);
+                  _fingerprintOf(local) == _lastTextHash);
           if (readable.hash != _lastHash) {
             if (canOverwrite) {
               final result = await _adoptImage(readable);
               if (result != _imageAdoptFailed) {
-                _setLastHash(readable.hash);
+                _recordSyncedImage(readable.hash);
               }
             } else {
               _setLastHash(readable.hash);
@@ -822,19 +983,27 @@ class SyncService extends ChangeNotifier {
           }
           currentClip = readable;
         } else if (readable.text.isNotEmpty) {
-          // Write only when we actually hold text — never over an image,
-          // and never over text too big to sync (B1/B4).
-          if (readable.hash != _lastHash && local != null && !oversize) {
-            await _writeClipboard(readable.text);
-          }
+          // Write only when we actually hold text — never over an
+          // unsynced image, and never over text too big to sync
+          // (B1/B4). Empty text with no image is safe to replace.
           if (readable.hash != _lastHash) {
-            _setLastHash(readable.hash);
+            // local == null with a synced image present is also safe
+            // to replace; local == null with nothing identifiable
+            // (file copy / failed read) is not.
+            if ((local != null || localImage.image != null) &&
+                !oversize &&
+                !protectLocalImage) {
+              await _writeClipboard(readable.text);
+              _recordSyncedText(readable.hash);
+            } else {
+              _setLastHash(readable.hash);
+            }
           }
           currentClip = readable;
         }
       }
       status = SyncStatus.ok;
-      if (!oversize) statusMessage = '';
+      if (!oversize) statusMessage = _imageProblem ?? '';
       lastSyncAt = DateTime.now();
       return true;
     } on ApiException catch (e) {
@@ -891,9 +1060,9 @@ class SyncService extends ChangeNotifier {
         if (!await _adoptLocked()) return;
       }
       var failed = false;
-      var oversize = false;
+      var blocked = false;
       try {
-        oversize = await _pushIfChanged();
+        blocked = await _pushIfChanged();
       } catch (e) {
         _recordFailure(e);
         failed = true;
@@ -907,7 +1076,9 @@ class SyncService extends ChangeNotifier {
       if (!failed) {
         _recordSuccess();
         status = SyncStatus.ok;
-        if (!oversize) statusMessage = '';
+        // Blocked = local content cannot sync (oversize text, image
+        // problem): keep the explanation instead of clearing it.
+        if (!blocked) statusMessage = _imageProblem ?? '';
         lastSyncAt = DateTime.now();
       }
     } finally {
@@ -919,7 +1090,11 @@ class SyncService extends ChangeNotifier {
   Future<void> _pushText(String text) async {
     if (_looksLikePairingCode(text)) {
       // A pairing code carries a token (+ key): it must never be
-      // synced to the server as a clip.
+      // synced to the server as a clip. Mark it seen so the gate
+      // does not retry it every tick (and can still reach a
+      // companion image check).
+      _lastTextHash = _fingerprintOf(text);
+      _persistHashes();
       return;
     }
     final key = _masterKey;
@@ -931,7 +1106,7 @@ class SyncService extends ChangeNotifier {
         kid: kid,
         device: settings.deviceName,
       );
-      _setLastHash(clip.hash);
+      _recordSyncedText(clip.hash);
       currentClip = Clip(
         id: clip.id,
         hash: clip.hash,
@@ -947,7 +1122,7 @@ class SyncService extends ChangeNotifier {
     }
     try {
       final clip = await _api.push(text, settings.deviceName);
-      _setLastHash(clip.hash);
+      _recordSyncedText(clip.hash);
       currentClip = clip;
     } on ApiException catch (e) {
       if (e.statusCode == 409) {
@@ -959,35 +1134,94 @@ class SyncService extends ChangeNotifier {
     }
   }
 
-  /// Push local text when it changed since the last sync.
-  /// Returns true when the push was skipped because the text is oversize
-  /// (the caller must still run the poll — B4).
+  /// Push local content when it changed since the last sync.
+  ///
+  /// Gate logic (the image half of this is what was broken — images
+  /// only synced when the text read returned null, but platforms
+  /// commonly report an image-only clipboard as empty text, and a
+  /// companion text that had not changed blocked the image check
+  /// forever):
+  /// - Changed text wins over a companion image; the image is
+  ///   marked seen so it does not sync one round later.
+  /// - Text absent, empty, or unchanged: check for an image
+  ///   (throttled on the timer path, immediate on a clipboard-change
+  ///   notification or manual sync).
+  /// Returns true when local content cannot sync and [statusMessage]
+  /// explains why (the caller must still run the poll — B4 — and
+  /// must not clear the message).
   Future<bool> _pushIfChanged() async {
     if (_needsKeyPairing) return false;
     if (!_serverKnown && _lastHash.isEmpty) {
       // Server state unknown and nothing persisted (B2): pushing blind
-      // could clobber a newer server clip with stale local text.
+      // could clobber a newer server clip with stale local content.
       return false;
     }
     final local = await _readClipboard();
-    if (local != null && local.isNotEmpty) {
-      if (_fingerprintOf(local) == _lastHash) return false;
+    final textPresent = local != null && local.isNotEmpty;
+    if (textPresent && _fingerprintOf(local) != _lastTextHash) {
       if (local.length > maxTextChars) {
         statusMessage = '这条内容太大了，同步不了';
         notifyListeners();
         return true;
       }
       await _pushText(local);
+      // Text won. Mark a companion image seen — now if the image
+      // check is due, otherwise on the next due check.
+      if (_imageCheckDue()) {
+        await _markCompanionImageSeen();
+      } else {
+        _suppressCompanionImage = true;
+        _suppressImageSeq = _clipboardSeq;
+      }
       return false;
     }
-    if (local != null) return false; // '' = genuinely empty text
-    // No text on the clipboard: maybe an image (Phase 5). Throttled
+    // Text absent, empty, or unchanged: maybe an image. Throttled
     // on the timer path (see _imageCheckDue) so a screenshot sitting
-    // on the clipboard does not trigger a full native read every 500ms.
-    if (_masterKey == null || !_imageCheckDue()) return false;
-    final image = await _readClipboardImage();
-    if (image == null) return false;
-    if (_fingerprintOfBytes(image.bytes) == _lastHash) return false;
+    // on the clipboard does not trigger a full native read every
+    // 500ms; a clipboard-change notification always checks.
+    if (!_imageCheckDue()) {
+      // Keep a known image problem visible between checks.
+      if (_imageProblem != null) {
+        statusMessage = _imageProblem!;
+        return true;
+      }
+      return false;
+    }
+    final localImage = await _readClipboardImage();
+    final image = localImage.image;
+    if (_suppressCompanionImage &&
+        textPresent &&
+        _suppressImageSeq == _clipboardSeq) {
+      // Companion of the text that just won: seen, not synced.
+      _suppressCompanionImage = false;
+      if (image != null) {
+        _lastImageHash = _fingerprintOfBytes(image.bytes);
+        _persistHashes();
+      }
+      _imageProblem = null;
+      return false;
+    }
+    _suppressCompanionImage = false;
+    if (localImage.problem != null) {
+      _imageProblem = localImage.problem;
+      statusMessage = _imageProblem!;
+      notifyListeners();
+      return true;
+    }
+    if (image == null) {
+      _imageProblem = null;
+      return false;
+    }
+    if (_fingerprintOfBytes(image.bytes) == _lastImageHash) {
+      _imageProblem = null;
+      return false;
+    }
+    if (_masterKey == null) {
+      _imageProblem = '图片需要加密密钥才能同步，请先扫码配对';
+      statusMessage = _imageProblem!;
+      notifyListeners();
+      return true;
+    }
     await _pushImage(image);
     return false;
   }
@@ -1010,31 +1244,64 @@ class SyncService extends ChangeNotifier {
       return;
     }
     if (readable.text.isEmpty) return;
-    // Don't clobber a non-text clipboard (image/file) or text too big
-    // to sync: record the server state but leave the clipboard alone.
+    // Never clobber unsynced local content (B1): changed text, text
+    // too big to sync, or an unsynced/unsyncable image hiding behind
+    // empty-or-unchanged text. Record the server state and leave
+    // the clipboard alone; the local content pushes on its own
+    // round and becomes the latest.
     final local = await _readClipboard();
-    if (local == null || local.length > maxTextChars) {
+    final localTextUnsynced = local != null &&
+        local.isNotEmpty &&
+        _fingerprintOf(local) != _lastTextHash;
+    if (localTextUnsynced ||
+        (local != null && local.length > maxTextChars)) {
+      _setLastHash(readable.hash);
+      currentClip = readable;
+      return;
+    }
+    final localImage = await _readClipboardImage();
+    if (_hasUnsyncedLocalImage(localImage)) {
+      _imageProblem = localImage.problem;
+      if (_imageProblem != null) statusMessage = _imageProblem!;
+      _setLastHash(readable.hash);
+      currentClip = readable;
+      return;
+    }
+    if (local == null && localImage.image == null) {
+      // No text and no image we can identify (a copied file, or a
+      // failed read): do not guess, leave the clipboard alone.
       _setLastHash(readable.hash);
       currentClip = readable;
       return;
     }
     await _writeClipboard(readable.text);
-    _setLastHash(readable.hash);
+    _recordSyncedText(readable.hash);
     currentClip = readable;
   }
 
   /// Inbound image (Phase 5): the thumbnail is already on [clip]
   /// (decrypted by [_readableClip]); fetch the full bytes and put
-  /// them on the clipboard. Never clobbers unsynced local text — in
-  /// that case the server state is recorded and the image waits in
-  /// history for a manual restore. A failed fetch leaves the hash
-  /// alone (with a 10s cooldown) so the next poll retries.
+  /// them on the clipboard. Never clobbers unsynced local text or
+  /// an unsynced local image — in that case the server state is
+  /// recorded and the image waits in history for a manual restore.
+  /// A failed fetch leaves the hash alone (with a 10s cooldown) so
+  /// the next poll retries.
   Future<void> _pollImage(Clip clip) async {
     currentClip = clip;
     final local = await _readClipboard();
     if (local != null &&
         local.isNotEmpty &&
-        _fingerprintOf(local) != _lastHash) {
+        _fingerprintOf(local) != _lastTextHash) {
+      _setLastHash(clip.hash);
+      return;
+    }
+    final localImage = await _readClipboardImage();
+    final localPrepared = localImage.image;
+    final alreadyThere = localPrepared != null &&
+        _fingerprintOfBytes(localPrepared.bytes) == clip.hash;
+    if (!alreadyThere && _hasUnsyncedLocalImage(localImage)) {
+      _imageProblem = localImage.problem;
+      if (_imageProblem != null) statusMessage = _imageProblem!;
       _setLastHash(clip.hash);
       return;
     }
@@ -1045,7 +1312,7 @@ class SyncService extends ChangeNotifier {
     final result = await _adoptImage(clip);
     if (result == _imageAdoptWrote ||
         result == _imageAdoptAlreadyThere) {
-      _setLastHash(clip.hash);
+      _recordSyncedImage(clip.hash);
       _imageFetchCooldownUntil = null;
     } else {
       _imageFetchCooldownUntil =
@@ -1063,9 +1330,9 @@ class SyncService extends ChangeNotifier {
     }
     _busy = true;
     try {
-      var oversize = false;
+      var blocked = false;
       try {
-        oversize = await _pushIfChanged();
+        blocked = await _pushIfChanged();
       } catch (e) {
         _recordFailure(e);
       }
@@ -1076,9 +1343,9 @@ class SyncService extends ChangeNotifier {
           await _poll();
           _recordSuccess();
           lastSyncAt = DateTime.now();
-          if (!oversize) {
+          if (!blocked) {
             status = SyncStatus.ok;
-            statusMessage = '';
+            statusMessage = _imageProblem ?? '';
           }
         } catch (e) {
           _recordFailure(e);
@@ -1092,6 +1359,7 @@ class SyncService extends ChangeNotifier {
 
   void _onClipboardChanged() {
     _clipboardChanged = true;
+    _clipboardSeq++;
     unawaited(_tickOnce());
   }
 
@@ -1238,9 +1506,9 @@ class SyncService extends ChangeNotifier {
       await Future.delayed(const Duration(milliseconds: 50));
       waited++;
     }
-    _lastHash = '';
-    settings.lastHash = '';
-    await settings.saveLastHash();
+    _clearAllHashes();
+    _imageProblem = null;
+    _suppressCompanionImage = false;
     // The key belongs to the old account: drop it too, or the new
     // account's clips would be encrypted under the wrong key. The
     // device id belongs to the old token as well.
@@ -1316,6 +1584,10 @@ class SyncService extends ChangeNotifier {
     if (png == null) return '图片损坏，无法恢复';
     final ok = await _listener.writeImage(png);
     if (!ok) return '写入剪切板失败，剪切板可能被其他程序占用';
+    // Clipboard now holds only this image (see _adoptImage).
+    _lastTextHash = '';
+    _suppressCompanionImage = false;
+    _persistHashes();
     currentClip = clip;
     notifyListeners();
     if (!_serverKnown && _lastHash.isEmpty) {
@@ -1376,9 +1648,10 @@ class SyncService extends ChangeNotifier {
   /// It becomes the clipboard content, then syncs like a normal copy.
   Future<void> shareImage(Uint8List bytes) async {
     if (!settings.isConfigured) return;
-    final prepared = ImageClip.prepare(bytes);
+    final result = ImageClip.prepareDetailed(bytes);
+    final prepared = result.image;
     if (prepared == null) {
-      statusMessage = '这张图片无法同步（格式不支持或太大）';
+      statusMessage = result.problem ?? '这张图片无法同步';
       notifyListeners();
       return;
     }
@@ -1398,6 +1671,10 @@ class SyncService extends ChangeNotifier {
         notifyListeners();
         return;
       }
+      // Clipboard now holds only this image (see _adoptImage).
+      _lastTextHash = '';
+      _suppressCompanionImage = false;
+      _persistHashes();
     }
     try {
       await _pushImage(prepared);

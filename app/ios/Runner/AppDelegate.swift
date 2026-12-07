@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -24,23 +25,37 @@ import UIKit
     channel.setMethodCallHandler { call, result in
       switch call.method {
       case "getClipboardImage":
-        if let image = UIPasteboard.general.image,
-           let png = image.pngData() {
-          result(["format": "png", "data": png.base64EncodedString()])
-        } else {
+        // hasImages is a detection API: it does not trigger the
+        // iOS 16+ paste-permission prompt. Only touch the actual
+        // content when an image is really there — Dart checks on
+        // every resume/manual sync, and prompting when the
+        // clipboard holds plain text would be hostile.
+        guard UIPasteboard.general.hasImages,
+              let image = UIPasteboard.general.image,
+              let png = image.pngData()
+        else {
           result(nil)
+          return
         }
+        result(["format": "png", "data": png.base64EncodedString()])
       case "setClipboardImage":
         guard let args = call.arguments as? [String: Any],
               let b64 = args["data"] as? String,
-              let data = Data(base64Encoded: b64),
-              let image = UIImage(data: data)
+              let data = Data(base64Encoded: b64)
         else {
           result(false)
           return
         }
-        UIPasteboard.general.image = image
-        result(true)
+        // Store the PNG bytes as-is (no UIImage re-encode round
+        // trip); fall back to the image API if the data is not a
+        // decodable PNG.
+        if UIImage(data: data) != nil {
+          UIPasteboard.general.setItems(
+            [[UTType.png.identifier: data]])
+          result(true)
+        } else {
+          result(false)
+        }
       default:
         result(FlutterMethodNotImplemented)
       }
