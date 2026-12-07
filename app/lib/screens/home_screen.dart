@@ -659,9 +659,19 @@ class _HomeScreenState extends State<HomeScreen> {
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Column(
               children: [
-                const SceneBanner(
-                  asset: 'assets/pup/scene-empty.webp',
-                  aspectRatio: 2,
+                // 空信箱（只有邮箱，没有第二只小狗——主角在状态区）。
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(20),
+                  child: Image.asset(
+                    'assets/pup/scene-empty-mailbox.webp',
+                    width: 230,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const SizedBox(
+                      width: 230,
+                      height: 160,
+                      child: ColoredBox(color: PuppyColors.tealSoft),
+                    ),
+                  ),
                 ),
                 const SizedBox(height: 12),
                 Text(
@@ -686,9 +696,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final unconfigured = sync.status == SyncStatus.unconfigured;
     return Scaffold(
       appBar: AppBar(
+        // 顶栏只放火漆印章标记——完整的小狗只出现在状态区主角位，
+        // 一个界面不摆两只。
         leading: const Padding(
-          padding: EdgeInsets.only(left: 12, top: 6, bottom: 6),
-          child: PuppyImage(mood: PuppyMood.idle, height: 40),
+          padding: EdgeInsets.only(left: 14, top: 10, bottom: 10),
+          child: WaxSealBadge(size: 34),
         ),
         title: const Text('ClipPup 剪贴汪'),
         actions: [

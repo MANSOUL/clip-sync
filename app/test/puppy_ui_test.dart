@@ -147,6 +147,78 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('ground shadow shrinks and fades as lift grows',
+        (tester) async {
+      Future<Size> shadowSize(double lift) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: PuppyGroundShadow(
+                  stageWidth: 200,
+                  height: 140,
+                  lift: lift,
+                ),
+              ),
+            ),
+          ),
+        );
+        return tester.getSize(
+          find.byKey(const ValueKey('puppy-ground-shadow')),
+        );
+      }
+
+      final grounded = await shadowSize(0);
+      final airborne = await shadowSize(140 * 0.16);
+      expect(airborne.width, lessThan(grounded.width * 0.75));
+      expect(airborne.height, lessThan(grounded.height));
+    });
+
+    testWidgets('shadow stays grounded while the puppy hops',
+        (tester) async {
+      Widget app(int celebrate) => MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: AnimatedPuppy(
+                  mood: PuppyMood.happy,
+                  height: 140,
+                  celebrate: celebrate,
+                ),
+              ),
+            ),
+          );
+      await tester.pumpWidget(app(0));
+      await tester.pump(const Duration(milliseconds: 100));
+      final grounded = tester.getSize(
+        find.byKey(const ValueKey('puppy-ground-shadow')),
+      );
+      final groundedY = tester
+          .getTopLeft(find.byKey(const ValueKey('puppy-ground-shadow')))
+          .dy;
+      // Trigger the celebrate hop and sample mid-air (~half of 720ms).
+      await tester.pumpWidget(app(1));
+      await tester.pump(const Duration(milliseconds: 360));
+      final airborne = tester.getSize(
+        find.byKey(const ValueKey('puppy-ground-shadow')),
+      );
+      final airborneY = tester
+          .getTopLeft(find.byKey(const ValueKey('puppy-ground-shadow')))
+          .dy;
+      expect(airborne.width, lessThan(grounded.width));
+      // Shadow is anchored to the ground line: it must not jump up
+      // with the puppy (only its size changes, so top moves down).
+      expect(airborneY, greaterThanOrEqualTo(groundedY));
+    });
+
+    testWidgets('wax seal badge is a paw motif, not a puppy',
+        (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: WaxSealBadge())),
+      );
+      expect(find.byIcon(Icons.pets), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
+    });
+
     testWidgets('mood switch crossfades to the new pose', (tester) async {
       Widget app(PuppyMood mood) => MaterialApp(
             home: Scaffold(body: AnimatedPuppy(mood: mood, height: 120)),

@@ -172,7 +172,8 @@ class _SecurityScreenState extends State<SecurityScreen> {
                     child: Text('暗号',
                         style: Theme.of(context).textTheme.titleMedium),
                   ),
-                  const PuppyImage(mood: PuppyMood.idle, height: 56),
+                  // 装饰位用火漆印章，不再摆一只完整的小狗。
+                  const WaxSealBadge(size: 44),
                 ],
               ),
               const SizedBox(height: 8),

@@ -6,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 ///
 /// 世界观：剪贴内容是信件和包裹，设备是地址和邮箱，小汪是跑腿的
 /// 邮差——同步就是它叼着信在设备之间来回跑。插画是专为界面画的
-/// 一套姿态（assets/pup/pose-*.webp，透明底）和场景图，不再复用
-/// 旧 icon 素材；睡觉、犯愁都有专属姿态，不用徽标凑数。
+/// 一套姿态（assets/pup/pose-*.webp，透明底、不带阴影，地面阴影
+/// 由代码画、随离地高度缩放）和场景图，不再复用旧 icon 素材；
+/// 睡觉、犯愁都有专属姿态，不用徽标凑数。一个界面最多一只完整
+/// 的小狗（主角），其余地方用爪印/信封/邮票/邮箱等邮差小元素。
 /// 同步引擎、API、加密一律不动——这里只有表现层、排版和文案。
 
 // ---------------------------------------------------------------------------
@@ -217,24 +219,135 @@ String puppyPoseAsset(PuppyMood mood) {
   }
 }
 
-/// 静态小狗插画（透明底）。[height] 是显示高度，宽度按姿态比例；
-/// 给了 [width] 时在框内 contain 并靠下对齐（睡觉姿态很宽，
-/// 靠这个收进舞台里不溢出）。
+/// 地面阴影：贴在地面线上的一团柔和椭圆，和小狗本体分离。
+///
+/// 姿态图里不带阴影（烘焙进去的阴影会跟着小狗一起跳，看着假）；
+/// 阴影由代码画：小狗离地越高（[lift] 越大，单位像素），阴影越小
+/// 越淡；落回地面时最大最实。横向位置跟着小狗的投影走（[dx]），
+/// 纵向永远钉在地面，不随小狗上下动。
+class PuppyGroundShadow extends StatelessWidget {
+  const PuppyGroundShadow({
+    super.key,
+    required this.stageWidth,
+    required this.height,
+    this.lift = 0,
+    this.dx = 0,
+    this.widthFactor = 0.45,
+    this.squash = 1,
+  });
+
+  /// 舞台宽度 / 小狗显示高度，用来定阴影的基础尺寸。
+  final double stageWidth;
+  final double height;
+
+  /// 小狗离地高度（像素，>=0）。跳得越高阴影越小越淡。
+  final double lift;
+
+  /// 小狗的横向位移，阴影跟随其地面投影。
+  final double dx;
+
+  /// 阴影基础宽度占舞台宽度的比例（坐姿窄、跑姿/睡姿宽）。
+  final double widthFactor;
+
+  /// 小狗的纵向缩放：蹲下挤压（<1）时阴影略变大，拉伸时略变小。
+  final double squash;
+
+  @override
+  Widget build(BuildContext context) {
+    // 归一化离地高度：跳到约 0.16 倍身高时阴影收到最小。
+    final liftNorm = (lift / (height * 0.16)).clamp(0.0, 1.0);
+    final scale = (1 - 0.38 * liftNorm) * (1 + (1 - squash) * 0.5);
+    final alpha = 0.20 - 0.11 * liftNorm;
+    final width = stageWidth * widthFactor * scale;
+    return Transform.translate(
+      offset: Offset(dx, 0),
+      child: Container(
+        key: const ValueKey('puppy-ground-shadow'),
+        width: width,
+        height: height * 0.085 * scale,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.all(
+            Radius.elliptical(width / 2, height * 0.085 * scale / 2),
+          ),
+          gradient: RadialGradient(
+            colors: [
+              PuppyColors.ink.withValues(alpha: alpha),
+              PuppyColors.ink.withValues(alpha: 0),
+            ],
+            stops: const [0.35, 1],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 各姿态阴影的基础宽度（占舞台比例）：坐姿窄，跑/睡姿宽。
+double _shadowWidthFactor(PuppyMood mood) {
+  switch (mood) {
+    case PuppyMood.running:
+      return 0.66;
+    case PuppyMood.dozing:
+      return 0.62;
+    case PuppyMood.happy:
+    case PuppyMood.worried:
+    case PuppyMood.idle:
+      return 0.45;
+  }
+}
+
+/// 火漆印章徽标：青绿圆章 + 白爪印。代替装饰性小狗图做品牌标记
+/// （一个界面只留一只完整的小狗，其余地方用邮差小元素）。
+class WaxSealBadge extends StatelessWidget {
+  const WaxSealBadge({super.key, this.size = 36});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Transform.rotate(
+      angle: -0.08,
+      child: Container(
+        width: size,
+        height: size,
+        decoration: const BoxDecoration(
+          color: PuppyColors.teal,
+          shape: BoxShape.circle,
+          boxShadow: [
+            BoxShadow(
+              color: Color(0x1F2E8B7A),
+              blurRadius: 4,
+              offset: Offset(0, 2),
+            ),
+          ],
+        ),
+        child: Icon(Icons.pets, size: size * 0.58, color: Colors.white),
+      ),
+    );
+  }
+}
+
+/// 静态小狗插画（透明底，无烘焙阴影）。[height] 是显示高度，宽度
+/// 按姿态比例；给了 [width] 时在框内 contain 并靠下对齐（睡觉
+/// 姿态很宽，靠这个收进舞台里不溢出）。[shadow] 为 true 时在脚下
+/// 垫一团代码画的地面阴影。
 class PuppyImage extends StatelessWidget {
   const PuppyImage({
     super.key,
     required this.mood,
     this.height = 120,
     this.width,
+    this.shadow = false,
   });
 
   final PuppyMood mood;
   final double height;
   final double? width;
+  final bool shadow;
 
   @override
   Widget build(BuildContext context) {
-    return Image.asset(
+    final image = Image.asset(
       puppyPoseAsset(mood),
       height: height,
       width: width,
@@ -242,6 +355,30 @@ class PuppyImage extends StatelessWidget {
       alignment: Alignment.bottomCenter,
       errorBuilder: (_, _, _) =>
           SizedBox(height: height, width: width ?? height),
+    );
+    if (!shadow) return image;
+    final stageW = width ?? height * 1.45;
+    return SizedBox(
+      width: stageW,
+      height: height,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: -height * 0.02,
+            child: Center(
+              child: PuppyGroundShadow(
+                stageWidth: stageW,
+                height: height,
+                widthFactor: _shadowWidthFactor(mood),
+              ),
+            ),
+          ),
+          Align(alignment: Alignment.bottomCenter, child: image),
+        ],
+      ),
     );
   }
 }
@@ -320,7 +457,12 @@ class _AnimatedPuppyState extends State<AnimatedPuppy>
       return SizedBox(
         width: stageW,
         height: h,
-        child: PuppyImage(mood: widget.mood, height: h, width: stageW),
+        child: PuppyImage(
+          mood: widget.mood,
+          height: h,
+          width: stageW,
+          shadow: true,
+        ),
       );
     }
     return SizedBox(
@@ -381,6 +523,23 @@ class _AnimatedPuppyState extends State<AnimatedPuppy>
             clipBehavior: Clip.none,
             children: [
               if (mood == PuppyMood.running) _pawTrail(t, h),
+              // 地面阴影：钉在地面线上，只随离地高度缩放/变淡，
+              // 不跟着小狗一起跳（dy 为负是离地）。
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: -h * 0.02,
+                child: Center(
+                  child: PuppyGroundShadow(
+                    stageWidth: stageW,
+                    height: h,
+                    lift: dy < 0 ? -dy : 0,
+                    dx: dx,
+                    widthFactor: _shadowWidthFactor(mood),
+                    squash: sy,
+                  ),
+                ),
+              ),
               Align(
                 alignment: Alignment.bottomCenter,
                 child: Transform.translate(

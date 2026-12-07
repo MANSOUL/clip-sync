@@ -15,7 +15,9 @@ class PrivacyScreen extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          const Center(child: PuppyImage(mood: PuppyMood.happy, height: 96)),
+          const Center(
+            child: PuppyImage(mood: PuppyMood.happy, height: 96, shadow: true),
+          ),
           const SizedBox(height: 12),
           const Text(
             'ClipPup 只做一件事：把你的剪贴板内容在你自己的设备之间同步。',
