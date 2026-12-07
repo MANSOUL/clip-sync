@@ -170,7 +170,11 @@ void main() {
 
       final grounded = await shadowSize(0);
       final airborne = await shadowSize(140 * 0.16);
-      expect(airborne.width, lessThan(grounded.width * 0.75));
+      // Default sitting shadow spans 52% of the stage and 12.5% of
+      // puppy height; it must read as a ground shadow, not a speck.
+      expect(grounded.width, closeTo(104, 0.01));
+      expect(grounded.height, closeTo(17.5, 0.01));
+      expect(airborne.width, closeTo(grounded.width * 0.62, 0.01));
       expect(airborne.height, lessThan(grounded.height));
     });
 

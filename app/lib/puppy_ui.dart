@@ -232,7 +232,8 @@ class PuppyGroundShadow extends StatelessWidget {
     required this.height,
     this.lift = 0,
     this.dx = 0,
-    this.widthFactor = 0.45,
+    this.baseDx = 0,
+    this.widthFactor = 0.52,
     this.squash = 1,
   });
 
@@ -246,6 +247,9 @@ class PuppyGroundShadow extends StatelessWidget {
   /// 小狗的横向位移，阴影跟随其地面投影。
   final double dx;
 
+  /// 姿态本身的重心偏移（例如待命姿态旁边有邮差包）。
+  final double baseDx;
+
   /// 阴影基础宽度占舞台宽度的比例（坐姿窄、跑姿/睡姿宽）。
   final double widthFactor;
 
@@ -257,42 +261,80 @@ class PuppyGroundShadow extends StatelessWidget {
     // 归一化离地高度：跳到约 0.16 倍身高时阴影收到最小。
     final liftNorm = (lift / (height * 0.16)).clamp(0.0, 1.0);
     final scale = (1 - 0.38 * liftNorm) * (1 + (1 - squash) * 0.5);
-    final alpha = 0.20 - 0.11 * liftNorm;
+    final alpha = 0.28 - 0.13 * liftNorm;
     final width = stageWidth * widthFactor * scale;
+    final shadowHeight = height * 0.125 * scale;
     return Transform.translate(
-      offset: Offset(dx, 0),
-      child: Container(
+      offset: Offset(dx + baseDx, 0),
+      child: CustomPaint(
         key: const ValueKey('puppy-ground-shadow'),
-        width: width,
-        height: height * 0.085 * scale,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.all(
-            Radius.elliptical(width / 2, height * 0.085 * scale / 2),
-          ),
-          gradient: RadialGradient(
-            colors: [
-              PuppyColors.ink.withValues(alpha: alpha),
-              PuppyColors.ink.withValues(alpha: 0),
-            ],
-            stops: const [0.35, 1],
-          ),
-        ),
+        size: Size(width, shadowHeight),
+        painter: _PuppyGroundShadowPainter(alpha: alpha),
       ),
     );
   }
+}
+
+/// 真正的椭圆径向渐变。不能直接把 RadialGradient 放进宽扁的
+/// BoxDecoration：它的半径按短边计算，最后只剩中心一小圈，
+/// 看起来像个小灰点。这里把画布缩放到单位圆再画，渐变会
+/// 沿椭圆的长短轴分别衰减。
+class _PuppyGroundShadowPainter extends CustomPainter {
+  const _PuppyGroundShadowPainter({required this.alpha});
+
+  final double alpha;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..shader = RadialGradient(
+        colors: [
+          PuppyColors.ink.withValues(alpha: alpha),
+          PuppyColors.ink.withValues(alpha: alpha * 0.72),
+          PuppyColors.ink.withValues(alpha: 0),
+        ],
+        stops: const [0, 0.6, 1],
+      ).createShader(const Rect.fromLTRB(-1, -1, 1, 1));
+    canvas
+      ..save()
+      ..translate(size.width / 2, size.height / 2)
+      ..scale(size.width / 2, size.height / 2)
+      ..drawCircle(Offset.zero, 1, paint)
+      ..restore();
+  }
+
+  @override
+  bool shouldRepaint(_PuppyGroundShadowPainter oldDelegate) =>
+      alpha != oldDelegate.alpha;
 }
 
 /// 各姿态阴影的基础宽度（占舞台比例）：坐姿窄，跑/睡姿宽。
 double _shadowWidthFactor(PuppyMood mood) {
   switch (mood) {
     case PuppyMood.running:
-      return 0.66;
+      return 0.76;
     case PuppyMood.dozing:
+      return 0.72;
+    case PuppyMood.idle:
       return 0.62;
     case PuppyMood.happy:
+      return 0.52;
     case PuppyMood.worried:
+      return 0.47;
+  }
+}
+
+/// 各姿态阴影中心相对舞台中心的偏移（占舞台比例）。
+double _shadowCenterOffsetFactor(PuppyMood mood) {
+  switch (mood) {
     case PuppyMood.idle:
-      return 0.45;
+      // 邮差包在右侧，整体重心略向小狗本体回收。
+      return -0.015;
+    case PuppyMood.happy:
+    case PuppyMood.running:
+    case PuppyMood.dozing:
+    case PuppyMood.worried:
+      return 0;
   }
 }
 
@@ -367,11 +409,12 @@ class PuppyImage extends StatelessWidget {
           Positioned(
             left: 0,
             right: 0,
-            bottom: -height * 0.02,
+            bottom: -height * 0.035,
             child: Center(
               child: PuppyGroundShadow(
                 stageWidth: stageW,
                 height: height,
+                baseDx: stageW * _shadowCenterOffsetFactor(mood),
                 widthFactor: _shadowWidthFactor(mood),
               ),
             ),
@@ -528,13 +571,14 @@ class _AnimatedPuppyState extends State<AnimatedPuppy>
               Positioned(
                 left: 0,
                 right: 0,
-                bottom: -h * 0.02,
+                bottom: -h * 0.035,
                 child: Center(
                   child: PuppyGroundShadow(
                     stageWidth: stageW,
                     height: h,
                     lift: dy < 0 ? -dy : 0,
                     dx: dx,
+                    baseDx: stageW * _shadowCenterOffsetFactor(mood),
                     widthFactor: _shadowWidthFactor(mood),
                     squash: sy,
                   ),
