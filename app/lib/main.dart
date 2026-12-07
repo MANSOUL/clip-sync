@@ -1,17 +1,16 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:tray_manager/tray_manager.dart';
-import 'package:window_manager/window_manager.dart';
 
-import '../puppy_ui.dart';
+import 'desktop_shell.dart';
+import 'platform_info.dart';
+import 'puppy_ui.dart';
 import 'screens/home_screen.dart';
 import 'settings_store.dart';
 import 'share_intent.dart';
 import 'sync_service.dart';
 
-bool get isDesktop => Platform.isMacOS || Platform.isWindows;
+bool get isDesktop => isDesktopPlatform;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -21,23 +20,7 @@ Future<void> main() async {
   final shareIntent = ShareIntent();
 
   if (isDesktop) {
-    await windowManager.ensureInitialized();
-    windowManager.addListener(_WindowListener());
-    await windowManager.waitUntilReadyToShow(
-      const WindowOptions(
-        size: Size(480, 760),
-        minimumSize: Size(420, 620),
-        center: true,
-        title: 'ClipPup',
-      ),
-      () async {
-        await windowManager.show();
-        await windowManager.focus();
-      },
-    );
-    // Closing the window hides it to the tray instead of quitting.
-    await windowManager.setPreventClose(true);
-    await _initTray(sync);
+    await initDesktopShell(sync);
   }
 
   runApp(ClipSyncApp(settings: settings, sync: sync));
@@ -50,7 +33,9 @@ Future<void> main() async {
 }
 
 /// First sync once the UI is up: adopt the server state, then start the
-/// platform's background sync. Shared text (Android share menu) is
+/// platform's background sync. Web takes the mobile path: inbound
+/// polling while the tab is open, manual send for outbound (the
+/// browser clipboard needs HTTPS). Shared text (Android share menu) is
 /// handled after adopt so it can't clobber unseen server state.
 Future<void> _initialSync(
     SyncService sync, ShareIntent shareIntent, bool desktop) async {
@@ -85,55 +70,6 @@ Future<void> _initialSync(
   }
 }
 
-class _WindowListener extends WindowListener {
-  @override
-  void onWindowClose() {
-    windowManager.hide();
-  }
-}
-
-Future<void> _initTray(SyncService sync) async {
-  await trayManager.setIcon('assets/tray_icon.png');
-  final menu = Menu(items: [
-    MenuItem(key: 'show', label: '显示窗口'),
-    MenuItem(key: 'sync', label: '立即同步'),
-    MenuItem.separator(),
-    MenuItem(key: 'quit', label: '退出'),
-  ]);
-  await trayManager.setContextMenu(menu);
-  trayManager.addListener(_TrayListener(sync));
-}
-
-class _TrayListener extends TrayListener {
-  _TrayListener(this.sync);
-
-  final SyncService sync;
-
-  @override
-  void onTrayIconMouseDown() {
-    windowManager.show();
-    windowManager.focus();
-  }
-
-  @override
-  void onTrayIconRightMouseDown() {
-    trayManager.popUpContextMenu();
-  }
-
-  @override
-  void onTrayMenuItemClick(MenuItem menuItem) {
-    switch (menuItem.key) {
-      case 'show':
-        windowManager.show();
-        windowManager.focus();
-      case 'sync':
-        sync.syncNow();
-      case 'quit':
-        windowManager.destroy();
-    }
-  }
-}
-
 class ClipSyncApp extends StatefulWidget {
   const ClipSyncApp({super.key, required this.settings, required this.sync});
 
@@ -160,9 +96,9 @@ class _ClipSyncAppState extends State<ClipSyncApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Mobile: sync once each time the app comes to the foreground, and
-    // keep polling the server while it stays there; stop when it goes
-    // to the background.
+    // Mobile/web: sync once each time the app comes to the
+    // foreground, and keep polling the server while it stays there;
+    // stop when it goes to the background (web: tab hidden).
     if (!isDesktop && state == AppLifecycleState.resumed) {
       widget.sync.syncNow();
       widget.sync.startServerPoll();

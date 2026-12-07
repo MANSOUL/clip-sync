@@ -1,0 +1,35 @@
+{
+    "name": "ClipPup 剪贴汪",
+    "short_name": "ClipPup",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#FFF9F0",
+    "theme_color": "#2E8B7A",
+    "description": "小狗邮差在你的设备之间叼着剪贴板跑腿，内容端到端加密。",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

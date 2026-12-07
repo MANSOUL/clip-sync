@@ -1,8 +1,10 @@
 import 'dart:convert';
-import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'platform_info.dart';
 
 const String defaultServerUrl = 'http://8.148.235.80:8899';
 
@@ -107,13 +109,7 @@ class SettingsStore {
     return 'http://$url';
   }
 
-  static String defaultDeviceName() {
-    if (Platform.isMacOS) return 'Mac';
-    if (Platform.isWindows) return 'Windows 电脑';
-    if (Platform.isAndroid) return '安卓手机';
-    if (Platform.isIOS) return 'iPhone';
-    return Platform.operatingSystem;
-  }
+  static String defaultDeviceName() => defaultDeviceNameForPlatform();
 
   /// 还没起过名字时的默认名（旧的平台代号也算没起名）。
   static bool isDefaultDeviceName(String name) {
@@ -126,14 +122,15 @@ class SettingsStore {
       'Windows 电脑',
       '安卓手机',
       'iPhone',
+      '网页',
     };
     return defaults.contains(name.trim());
   }
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
-    serverUrl = normalizeServerUrl(
-        prefs.getString(_kServerUrl) ?? defaultServerUrl);
+    serverUrl = normalizeServerUrl(prefs.getString(_kServerUrl) ??
+        (kIsWeb ? Uri.base.origin : defaultServerUrl));
     deviceName = prefs.getString(_kDeviceName) ?? defaultDeviceName();
     deviceId = prefs.getString(_kDeviceId) ?? '';
     userId = prefs.getString(_kUserId) ?? '';
@@ -149,8 +146,50 @@ class SettingsStore {
     puppyCollapsed = prefs.getBool(_kPuppyCollapsed) ?? false;
     deviceNamed = prefs.getBool(_kDeviceNamed) ?? false;
     pairedDevices = _decodePairedDevices(prefs.getString(_kPairedDevices));
-    token = await _secure.read(key: _kToken) ?? '';
-    masterKeyBase64 = await _secure.read(key: _kMasterKey) ?? '';
+    token = await _secureRead(_kToken) ?? '';
+    masterKeyBase64 = await _secureRead(_kMasterKey) ?? '';
+  }
+
+
+  static String _fallbackKey(String key) => 'secure_fallback_$key';
+
+  /// Secure storage with a localStorage fallback. On web,
+  /// flutter_secure_storage encrypts with WebCrypto, which browsers
+  /// only expose in secure contexts (HTTPS/localhost); on plain HTTP
+  /// every call throws and the token/key would vanish on reload.
+  /// The fallback keeps pairing persistent there — same-origin
+  /// storage only, on an origin the pairing code already transited.
+  Future<String?> _secureRead(String key) async {
+    try {
+      final v = await _secure.read(key: key);
+      if (v != null) return v;
+    } catch (_) {
+      // Fall through to the fallback below.
+    }
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_fallbackKey(key));
+  }
+
+  Future<void> _secureWrite(String key, String value) async {
+    try {
+      await _secure.write(key: key, value: value);
+      // A stale fallback copy must not resurrect an old token/key.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_fallbackKey(key));
+    } catch (_) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_fallbackKey(key), value);
+    }
+  }
+
+  Future<void> _secureDelete(String key) async {
+    try {
+      await _secure.delete(key: key);
+    } catch (_) {
+      // Unavailable on web over plain HTTP; fallback cleared below.
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_fallbackKey(key));
   }
 
   static List<PairedDevice> _decodePairedDevices(String? raw) {
@@ -205,14 +244,14 @@ class SettingsStore {
     await prefs.setBool(_kPuppyCollapsed, puppyCollapsed);
     await prefs.setBool(_kDeviceNamed, deviceNamed);
     if (token.isEmpty) {
-      await _secure.delete(key: _kToken);
+      await _secureDelete(_kToken);
     } else {
-      await _secure.write(key: _kToken, value: token);
+      await _secureWrite(_kToken, token);
     }
     if (masterKeyBase64.isEmpty) {
-      await _secure.delete(key: _kMasterKey);
+      await _secureDelete(_kMasterKey);
     } else {
-      await _secure.write(key: _kMasterKey, value: masterKeyBase64);
+      await _secureWrite(_kMasterKey, masterKeyBase64);
     }
   }
 

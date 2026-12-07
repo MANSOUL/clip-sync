@@ -94,9 +94,12 @@ data/audit.jsonl（写操作审计日志，只记动作与用户 id）、
 存储：data/current.json + data/history.jsonl（最多 100 条），重启不丢。
 （多用户之后见上：顶层这两个文件只在迁移前存在。）
 环境变量：CLIP_TOKEN（必填，没有就拒绝启动）、PORT（默认 8899）、
-DATA_DIR（默认 ./data）、CLIP_MAX_TEXT（默认 200000 字符）。
+DATA_DIR（默认 ./data）、CLIP_MAX_TEXT（默认 200000 字符）、
+WEB_DIR（默认 ./web，Flutter Web 构建产物；GET / 打开网页版，
+与 API 同源免 CORS，静态文件不鉴权、API 照旧鉴权）。
 """
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -110,11 +113,16 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 TOKEN = os.environ.get("CLIP_TOKEN", "")
 PORT = int(os.environ.get("PORT", "8899"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
+# Flutter Web build output, served at / from the same origin as the
+# API (no CORS). Static shell is public; every API route still
+# requires the bearer token exactly as before.
+WEB_DIR = Path(os.environ.get(
+    "WEB_DIR", str(Path(__file__).resolve().parent / "web")))
 MAX_TEXT = int(os.environ.get("CLIP_MAX_TEXT", "200000"))
 MAX_HISTORY = 100
 # v2 ciphertext cap: 200KB plaintext -> ~273KB base64 (nonce 24B + tag
@@ -811,6 +819,79 @@ class StoreManager:
 MANAGER = None  # main() 里建，测试直接替换
 
 
+
+# --- Flutter Web static shell -------------------------------------------
+# GET paths that belong to the API (auth required, JSON answers).
+# Everything else GET is a static file from WEB_DIR or, for
+# extensionless paths, the SPA index. API routes always win.
+API_GET_PATHS = {"/health", "/me", "/devices", "/clip", "/history",
+                 "/images"}
+
+STATIC_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".json": "application/json; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+}
+# Same-name files that change every build must revalidate; the rest
+# (canvaskit, fonts, icons, puppy art) can sit in cache for a day.
+STATIC_NO_CACHE = {".html", ".js", ".mjs", ".json"}
+STATIC_GZIP_TYPES = {".html", ".js", ".mjs", ".wasm", ".json", ".css",
+                     ".svg", ".txt", ".map"}
+_gzip_cache = {}
+_gzip_lock = threading.Lock()
+
+
+def _static_file_for(url_path):
+    """Resolve a URL path to a file inside WEB_DIR, or None.
+
+    Extensionless unknown paths fall back to index.html (SPA routing);
+    missing files with an extension are a real 404. Traversal outside
+    WEB_DIR never resolves."""
+    rel = unquote(url_path).lstrip("/")
+    if not rel:
+        rel = "index.html"
+    root = WEB_DIR.resolve()
+    candidate = (root / rel).resolve()
+    if candidate.is_file() and candidate.is_relative_to(root):
+        return candidate
+    if "." not in rel.rsplit("/", 1)[-1]:
+        index = root / "index.html"
+        if index.is_file():
+            return index
+    return None
+
+
+def _gzipped(path, raw):
+    """gzip bytes for a static file, cached by path+mtime+size."""
+    stat = path.stat()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _gzip_lock:
+        hit = _gzip_cache.get(key)
+        if hit is not None:
+            return hit
+    body = gzip.compress(raw, compresslevel=6)
+    with _gzip_lock:
+        if len(_gzip_cache) > 64:
+            _gzip_cache.clear()
+        _gzip_cache[key] = body
+    return body
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -862,10 +943,50 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return None
 
+    def _serve_static(self, parsed, head_only=False):
+        path = _static_file_for(parsed.path)
+        if path is None:
+            return self._send(404, {"error": "not found"})
+        suffix = path.suffix.lower()
+        mime = STATIC_MIME.get(suffix, "application/octet-stream")
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return self._send(404, {"error": "not found"})
+        body = raw
+        gzipped = False
+        if (suffix in STATIC_GZIP_TYPES and len(raw) > 8192
+                and "gzip" in (self.headers.get("Accept-Encoding") or "")):
+            body = _gzipped(path, raw)
+            gzipped = True
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        if suffix in STATIC_NO_CACHE:
+            self.send_header("Cache-Control", "no-cache")
+        else:
+            self.send_header("Cache-Control", "public, max-age=86400")
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.end_headers()
+        if body and not head_only:
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        parsed = urlparse(self.path)
+        if parsed.path in API_GET_PATHS or parsed.path.startswith("/blob/"):
+            return self._send(404, {"error": "not found"})
+        return self._serve_static(parsed, head_only=True)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             return self._send(200, {"ok": True})
+        if (parsed.path not in API_GET_PATHS
+                and not parsed.path.startswith("/blob/")):
+            # Web shell + assets: public, same origin as the API.
+            return self._serve_static(parsed)
         user = self._authed_user()
         if user is None:
             return self._send(401, {"error": "unauthorized"})

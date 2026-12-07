@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/services.dart';
 
 import 'image_clip.dart';
+import 'platform_info.dart';
 
 /// Native clipboard-change notifications on desktop (I10).
 ///
@@ -89,7 +89,7 @@ class ClipboardListener {
   /// alone is still written. Every other platform takes PNG as-is.
   Future<bool> writeImage(Uint8List pngBytes) async {
     try {
-      if (Platform.isWindows) {
+      if (isWindowsPlatform) {
         final dib = ImageClip.pngToDib(pngBytes);
         final ok = await _channel.invokeMethod<bool>(
           'setClipboardImage',

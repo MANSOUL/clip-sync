@@ -82,9 +82,27 @@ jobs:
           name: clip-sync-ios-unsigned
           path: clip-sync-ios-unsigned.zip
 
+
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - working-directory: app
+        run: flutter build web --release
+      - run: tar czf clip-sync-web.tar.gz -C app/build/web .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-sync-web
+          path: clip-sync-web.tar.gz
+
   release:
     name: GitHub Release
-    needs: [android, macos, windows, ios-unsigned]
+    needs: [android, macos, windows, ios-unsigned, web]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -100,7 +118,8 @@ jobs:
             artifacts/clip-sync-macos-app/clip-sync-macos.zip \
             artifacts/clip-sync-windows/clip-sync-windows.zip \
             artifacts/clip-sync-ios-unsigned/clip-sync-ios-unsigned.zip \
+            artifacts/clip-sync-web/clip-sync-web.tar.gz \
             --title "clip-sync ${{ github.ref_name }}" \
-            --notes "Android APK / macOS app / Windows exe / 未签名的 iOS 包（需自行签名，见 app/README.md）。"
+            --notes "Android APK / macOS app / Windows exe / 未签名的 iOS 包（需自行签名，见 app/README.md）/ Web 版（解压后由 server.py 同源托管）。"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

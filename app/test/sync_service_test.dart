@@ -1468,4 +1468,103 @@ void main() {
       expect(api.pushedImages, hasLength(1));
     });
   });
+
+  group('Web manual mode (browser clipboard blocked on HTTP)', () {
+    SyncService manualSync(SettingsStore s) =>
+        SyncService(s, api: api, clipboardAvailable: false);
+
+    test('adopt shows server clip in UI, never touches clipboard',
+        () async {
+      final key = testKey();
+      await seedV2('from phone', key);
+      clipboard.text = 'local stuff that must not be pushed or clobbered';
+      final sync = manualSync(settingsWithKey(key));
+      await sync.adoptServerState();
+      expect(sync.currentClip?.text, 'from phone');
+      expect(clipboard.written, isEmpty);
+      expect(api.pushedV2, hasLength(1)); // only the seed
+      expect(sync.statusMessage, contains('HTTPS'));
+    });
+
+    test('syncNow pulls inbound but never auto-pushes local text',
+        () async {
+      final key = testKey();
+      final sync = manualSync(settingsWithKey(key));
+      await sync.adoptServerState();
+      clipboard.text = 'copied in another tab';
+      await seedV2('new letter', key);
+      await sync.syncNow();
+      expect(sync.currentClip?.text, 'new letter');
+      expect(clipboard.written, isEmpty);
+      // The seed is the only v2 push; local clipboard text stayed put.
+      expect(api.pushedV2, hasLength(1));
+    });
+
+    test('manualSendText pushes encrypted through the normal path',
+        () async {
+      final key = testKey();
+      final sync = manualSync(settingsWithKey(key));
+      await sync.adoptServerState();
+      final err = await sync.manualSendText('手动寄的信');
+      expect(err, isNull);
+      expect(api.pushedTexts, isEmpty);
+      expect(api.pushedV2, hasLength(1));
+      expect(
+          await CryptoVault()
+              .decrypt(key, api.pushedV2.first['cipher'] as String),
+          '手动寄的信');
+      expect(sync.currentClip?.text, '手动寄的信');
+      expect(clipboard.written, isEmpty);
+    });
+
+    test('manualSendText rejects empty and pairing codes', () async {
+      final sync = manualSync(settingsWithKey(testKey()));
+      await sync.adoptServerState();
+      expect(await sync.manualSendText('  '), contains('粘贴'));
+      final code = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        key: CryptoVault.keyToBase64(testKey()),
+      ).encode();
+      expect(await sync.manualSendText(code), contains('配对码'));
+      expect(api.pushedV2, isEmpty);
+    });
+
+    test('restore in manual mode pushes and explains manual copy',
+        () async {
+      final key = testKey();
+      final clip = await seedV2('old letter', key);
+      final sync = manualSync(settingsWithKey(key));
+      await sync.adoptServerState();
+      final readable = sync.currentClip!;
+      expect(readable.text, 'old letter');
+      final err = await sync.restoreFromHistory(readable);
+      expect(err, contains('手动复制'));
+      expect(clipboard.written, isEmpty);
+      expect(clip.hash, readable.hash);
+    });
+
+    test('fresh device join exchanges a per-device token', () async {
+      final key = testKey();
+      await seedV2('paired content', key);
+      clipboard.text = '';
+      final s = settings()
+        ..token = ''
+        ..userId = '';
+      final sync = SyncService(s, api: api);
+      final payload = PairingPayload(
+        server: 'http://test',
+        token: 'test-token',
+        name: 'other',
+        key: CryptoVault.keyToBase64(key),
+      );
+      final err = await sync.joinViaQr(payload, api: api);
+      expect(err, isNull);
+      // Not the scanned shared token: this device got its own.
+      expect(s.token, 'device-token-2');
+      expect(s.deviceId, 'dev_2');
+      expect(api.issuedDevices, ['test']);
+      expect(sync.currentClip?.text, 'paired content');
+    });
+  });
 }

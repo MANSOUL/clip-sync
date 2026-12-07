@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'api.dart';
+import 'clipboard_access.dart';
 import 'clipboard_listener.dart';
 import 'crypto_vault.dart';
 import 'image_clip.dart';
@@ -32,10 +33,14 @@ const int maxTextChars = 200000;
 ///    successful pull establishes it (B2).
 class SyncService extends ChangeNotifier {
   SyncService(this.settings,
-      {ClipApi? api, ClipboardListener? listener, CryptoVault? vault})
+      {ClipApi? api,
+      ClipboardListener? listener,
+      CryptoVault? vault,
+      bool? clipboardAvailable})
       : _apiOverride = api,
         _listener = listener ?? ClipboardListener(),
-        _vault = vault ?? CryptoVault() {
+        _vault = vault ?? CryptoVault(),
+        _clipboardAvailableOverride = clipboardAvailable {
     _lastHash = settings.lastHash;
     // Seed per-type hashes from the single hash when they were
     // never persisted (upgrade from before per-type tracking; see
@@ -52,6 +57,19 @@ class SyncService extends ChangeNotifier {
   final ClipApi? _apiOverride;
   final ClipboardListener _listener;
   final CryptoVault _vault;
+  final bool? _clipboardAvailableOverride;
+
+  /// Web over plain HTTP: the browser blocks the Clipboard API
+  /// (insecure context), so nothing may read or write the system
+  /// clipboard automatically. Inbound clips still arrive by polling
+  /// and show in the UI; outbound goes through [manualSendText].
+  /// Flips off by itself once the server is on HTTPS — nothing here
+  /// hardcodes the current HTTP deployment.
+  bool get manualClipboardMode {
+    final override = _clipboardAvailableOverride;
+    if (override != null) return !override;
+    return kIsWeb && !clipboardApiAvailable();
+  }
 
   ClipApi get _api =>
       _apiOverride ??
@@ -901,10 +919,31 @@ class SyncService extends ChangeNotifier {
       // Encryption first: a keyless device either generates a key
       // (fresh account) or stops here for QR pairing (v2 exists).
       if (!await _ensureEncryption()) return false;
-      final local = await _readClipboard();
       final serverClip = await _api.latest();
       _serverKnown = true;
       _recordSuccess();
+      if (manualClipboardMode) {
+        // Web/HTTP: never touch the system clipboard. Adopt the
+        // server state into the UI only.
+        if (serverClip != null) {
+          final readable = await _readableClip(serverClip);
+          if (readable != null) {
+            currentClip = readable;
+            if (readable.isImage) {
+              _recordSyncedImage(readable.hash);
+            } else {
+              _recordSyncedText(readable.hash);
+            }
+          } else {
+            _setLastHash(serverClip.hash);
+          }
+        }
+        status = SyncStatus.ok;
+        statusMessage = '网页版暂时不能自动读剪贴板（需要 HTTPS），可以手动粘贴发送';
+        lastSyncAt = DateTime.now();
+        return true;
+      }
+      final local = await _readClipboard();
       var oversize = false;
       if (local != null &&
           local.isNotEmpty &&
@@ -1150,6 +1189,9 @@ class SyncService extends ChangeNotifier {
   /// explains why (the caller must still run the poll — B4 — and
   /// must not clear the message).
   Future<bool> _pushIfChanged() async {
+    // Web/HTTP: outbound is explicit (manualSendText), never an
+    // automatic clipboard read the browser would block anyway.
+    if (manualClipboardMode) return false;
     if (_needsKeyPairing) return false;
     if (!_serverKnown && _lastHash.isEmpty) {
       // Server state unknown and nothing persisted (B2): pushing blind
@@ -1239,6 +1281,18 @@ class SyncService extends ChangeNotifier {
       _setLastHash(clip.hash);
       return;
     }
+    if (manualClipboardMode) {
+      // Inbound still lands in the UI; only the system-clipboard
+      // write is impossible until HTTPS.
+      currentClip = readable;
+      if (readable.isImage) {
+        _recordSyncedImage(readable.hash);
+      } else {
+        _recordSyncedText(readable.hash);
+      }
+      statusMessage = '新信到了，点它就能复制';
+      return;
+    }
     if (readable.isImage) {
       await _pollImage(readable);
       return;
@@ -1274,7 +1328,13 @@ class SyncService extends ChangeNotifier {
       currentClip = readable;
       return;
     }
-    await _writeClipboard(readable.text);
+    try {
+      await _writeClipboard(readable.text);
+    } catch (_) {
+      // Browser refused (HTTPS web without focus/permission): keep
+      // the clip in the UI instead of retrying every poll.
+      statusMessage = '新信到了，点它就能复制';
+    }
     _recordSyncedText(readable.hash);
     currentClip = readable;
   }
@@ -1288,6 +1348,13 @@ class SyncService extends ChangeNotifier {
   /// the next poll retries.
   Future<void> _pollImage(Clip clip) async {
     currentClip = clip;
+    if (kIsWeb) {
+      // No native image-clipboard channel in the browser; the
+      // thumbnail/full view in the UI is the delivery. Record the
+      // state so polls don't refetch the blob forever.
+      _recordSyncedImage(clip.hash);
+      return;
+    }
     final local = await _readClipboard();
     if (local != null &&
         local.isNotEmpty &&
@@ -1536,10 +1603,15 @@ class SyncService extends ChangeNotifier {
   Future<String?> restoreFromHistory(Clip clip) async {
     if (clip.isImage) return restoreImageFromHistory(clip);
     if (!settings.isConfigured) return '请先配置服务器地址和 token';
-    try {
-      await _writeClipboard(clip.text);
-    } catch (_) {
-      return '写入剪切板失败，剪切板可能被其他程序占用';
+    var writeHint = '';
+    if (manualClipboardMode) {
+      writeHint = '网页版暂时不能直接写剪贴板（需要 HTTPS），请手动复制这段文字';
+    } else {
+      try {
+        await _writeClipboard(clip.text);
+      } catch (_) {
+        return '写入剪切板失败，剪切板可能被其他程序占用';
+      }
     }
     currentClip = clip;
     notifyListeners();
@@ -1550,7 +1622,7 @@ class SyncService extends ChangeNotifier {
     }
     if (!_serverKnown && _lastHash.isEmpty) {
       // State unknown; the next sync round retries the push.
-      return null;
+      return writeHint.isEmpty ? null : writeHint;
     }
     if (_looksLikePairingCode(clip.text)) {
       statusMessage = '配对码已复制到剪切板，不会同步到服务器';
@@ -1569,7 +1641,7 @@ class SyncService extends ChangeNotifier {
       return '已复制到剪切板，但同步到服务器失败';
     }
     notifyListeners();
-    return null;
+    return writeHint.isEmpty ? null : writeHint;
   }
 
   /// Put a history image back on the clipboard and push it once
@@ -1582,8 +1654,14 @@ class SyncService extends ChangeNotifier {
     if (bytes == null) return '取回图片失败，请稍后重试';
     final png = ImageClip.toPng(bytes);
     if (png == null) return '图片损坏，无法恢复';
-    final ok = await _listener.writeImage(png);
-    if (!ok) return '写入剪切板失败，剪切板可能被其他程序占用';
+    var writeHint = '';
+    if (kIsWeb) {
+      // No image-clipboard channel in the browser yet.
+      writeHint = '网页版暂时不能把图片写进剪贴板，已同步到其他设备';
+    } else {
+      final ok = await _listener.writeImage(png);
+      if (!ok) return '写入剪切板失败，剪切板可能被其他程序占用';
+    }
     // Clipboard now holds only this image (see _adoptImage).
     _lastTextHash = '';
     _suppressCompanionImage = false;
@@ -1592,7 +1670,7 @@ class SyncService extends ChangeNotifier {
     notifyListeners();
     if (!_serverKnown && _lastHash.isEmpty) {
       // State unknown; the next sync round retries the push.
-      return null;
+      return writeHint.isEmpty ? null : writeHint;
     }
     try {
       await _pushImage(PreparedImage(
@@ -1611,7 +1689,7 @@ class SyncService extends ChangeNotifier {
       return '已复制到剪切板，但同步到服务器失败';
     }
     notifyListeners();
-    return null;
+    return writeHint.isEmpty ? null : writeHint;
   }
 
   /// Text shared in from another app (Android share / process-text).
@@ -1642,6 +1720,39 @@ class SyncService extends ChangeNotifier {
       _recordFailure(e);
     }
     notifyListeners();
+  }
+
+  /// Manual send (web): the user pasted/typed text into the page
+  /// because the browser clipboard is blocked on plain HTTP. Goes
+  /// through the normal encrypted push path; never touches the
+  /// system clipboard. Returns null on success, else a plain message.
+  Future<String?> manualSendText(String text) async {
+    if (!settings.isConfigured) return '请先配对或申请加入';
+    if (text.trim().isEmpty) return '先粘贴或输入要发送的文字';
+    if (text.length > maxTextChars) return '这条内容太大了，同步不了';
+    if (_looksLikePairingCode(text)) {
+      return '这是配对码，去设置里粘贴加入，不要当普通文字发送';
+    }
+    try {
+      if (!_serverKnown) {
+        if (!await adoptServerState()) {
+          return statusMessage.isEmpty ? '还没连上服务器，稍后再试' : statusMessage;
+        }
+      }
+      if (_needsKeyPairing) {
+        return '这台设备还没有加密密钥，请先用配对码加入';
+      }
+      await _pushText(text);
+      status = SyncStatus.ok;
+      statusMessage = '已发送，小汪叼走啦';
+      lastSyncAt = DateTime.now();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      _recordFailure(e);
+      notifyListeners();
+      return '发送失败：${friendlyError(e)}';
+    }
   }
 
   /// Image shared in from another app (Android share menu, Phase 5).
@@ -1747,41 +1858,46 @@ class SyncService extends ChangeNotifier {
         me.userId.isNotEmpty && me.userId == settings.userId;
     var adoptedToken = payload.token;
     var adoptedDeviceId = '';
-    if (isSameUser) {
-      // This device already has its own token and it still works
-      // (re-scan): keep it — re-issuing would litter the device list
-      // with a duplicate row for the same physical device. The check
-      // goes through the current token, so a revoked token falls
-      // through to the exchange below and rejoins cleanly.
-      var keepCurrent = false;
-      if (settings.deviceId.isNotEmpty && settings.token.isNotEmpty) {
-        try {
-          final currentMe = await _api.me();
-          keepCurrent = currentMe.userId == me.userId;
-        } catch (_) {
-          keepCurrent = false;
-        }
+    // This device already has its own token for this account and it
+    // still works (re-scan): keep it — re-issuing would litter the
+    // device list with a duplicate row for the same physical device.
+    // The check goes through the current token, so a revoked token
+    // falls through to the exchange below and rejoins cleanly.
+    var keepCurrent = false;
+    if (isSameUser &&
+        settings.deviceId.isNotEmpty &&
+        settings.token.isNotEmpty) {
+      try {
+        final currentMe = await _api.me();
+        keepCurrent = currentMe.userId == me.userId;
+      } catch (_) {
+        keepCurrent = false;
       }
-      if (keepCurrent) {
-        adoptedToken = settings.token;
-        adoptedDeviceId = settings.deviceId;
-      } else {
-        try {
-          final grant = await checkApi.issueDeviceToken(
-            device: settings.deviceName,
-          );
-          if (grant.token.isNotEmpty) {
-            adoptedToken = grant.token;
-            adoptedDeviceId = grant.deviceId;
-          }
-        } on ApiException catch (e) {
-          if (e.statusCode != 404) {
-            return '加入失败：${friendlyError(e)}';
-          }
-          // Old server: fall through with the scanned token.
-        } catch (_) {
-          return '加入失败：网络不通';
+    }
+    if (keepCurrent) {
+      adoptedToken = settings.token;
+      adoptedDeviceId = settings.deviceId;
+    } else {
+      // Exchange the scanned shared token for this device's own
+      // token (Phase 3) — including a fresh device joining for the
+      // first time, so revoking one device later cannot kill the
+      // device that showed the code. Old servers (404) keep the
+      // scanned token.
+      try {
+        final grant = await checkApi.issueDeviceToken(
+          device: settings.deviceName,
+        );
+        if (grant.token.isNotEmpty) {
+          adoptedToken = grant.token;
+          adoptedDeviceId = grant.deviceId;
         }
+      } on ApiException catch (e) {
+        if (e.statusCode != 404) {
+          return '加入失败：${friendlyError(e)}';
+        }
+        // Old server: fall through with the scanned token.
+      } catch (_) {
+        return '加入失败：网络不通';
       }
     }
     // Verified: adopt. Reset first (B5) so the previous user's state
@@ -1789,16 +1905,19 @@ class SyncService extends ChangeNotifier {
     // account, where the key and the last-synced state stay.
     final oldToken = settings.token;
     final oldUrl = settings.serverUrl;
-    settings.serverUrl = SettingsStore.normalizeServerUrl(payload.server);
+    final newUrl = SettingsStore.normalizeServerUrl(payload.server);
+    // Reset BEFORE adopting the new identity: reset clears the
+    // device id and key of the old account, and must not wipe the
+    // per-device token just exchanged for this one.
+    if (!isSameUser && (payload.token != oldToken || newUrl != oldUrl)) {
+      await resetForTokenChange();
+    }
+    settings.serverUrl = newUrl;
     settings.token = adoptedToken;
     settings.deviceId = adoptedDeviceId;
     settings.userId = me.userId;
     settings.userName = me.name;
     await settings.save();
-    if (!isSameUser &&
-        (payload.token != oldToken || settings.serverUrl != oldUrl)) {
-      await resetForTokenChange();
-    }
     // Phase 2 key adoption: the QR may carry the master key. Adopt it
     // only after /me verified — a wrong code must never leave a key
     // behind. A null key means a Phase 1 code (or a device with no key

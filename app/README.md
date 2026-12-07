@@ -1,4 +1,4 @@
-# ClipPup 剪贴汪（Flutter，四端同一份代码）
+# ClipPup 剪贴汪（Flutter，五端同一份代码）
 
 剪切板同步的可安装版。服务器不变（`../server.py`），App 只是一个更好
 用的客户端：桌面端常驻托盘自动同步，手机端打开就同步一次。
@@ -11,6 +11,7 @@
 | Windows | 全自动：同上，托盘图标 + 窗口 |
 | Android | 打开 App 自动同步一次，也可以点“立即同步”；系统不允许后台读剪切板，没有全自动 |
 | iPhone | 打开 App 自动同步一次，也可以点“立即同步”；同上，苹果不让任何 App 后台读剪切板 |
+| 网页 | 服务器同源托管（`http://8.148.235.80:8899/`），粘贴配对码加入；标签页打开时自动接收，HTTP 下浏览器不让读剪贴板，发送用首页手动寄信框，接上 HTTPS 后自动同步 |
 
 历史页（`GET /history`）点一条就复制回本地剪切板。
 
@@ -36,6 +37,7 @@ flutter build apk --release        # Android APK: build/app/outputs/flutter-apk/
 flutter build macos --release      # macOS: build/macos/Build/Products/Release/clip_sync.app
 flutter build windows --release    # Windows: build/windows/x64/runner/Release/
 flutter build ios --release --no-codesign   # 未签名的 iOS 包（见下）
+flutter build web --release        # 网页版: build/web（deploy-server.py 上传到服务器同源托管）
 ```
 
 CI（`.github/workflows/build.yml`）会在每次 push / tag 时编 Android、

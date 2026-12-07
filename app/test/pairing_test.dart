@@ -23,6 +23,12 @@ class FakeJoinApi extends ClipApi {
   }
 
   @override
+  Future<DeviceTokenGrant> issueDeviceToken({required String device}) async {
+    return const DeviceTokenGrant(
+        token: 'device-token', deviceId: 'dev_qr', userId: 'u_qr');
+  }
+
+  @override
   Future<Clip?> latest({String since = ''}) async => null;
 
   @override
@@ -170,7 +176,9 @@ void main() {
       final err = await sync.joinViaQr(goodPayload, api: api);
       expect(err, isNull);
       expect(s.serverUrl, 'http://8.148.235.80:8899');
-      expect(s.token, 'qr-token');
+      // The scanned shared token is exchanged for this device's own.
+      expect(s.token, 'device-token');
+      expect(s.deviceId, 'dev_qr');
       expect(s.userId, 'u_qr');
       expect(s.userName, '扫码用户');
       expect(s.pairedDevices.map((d) => d.name), ['Jackson 的 Mac']);
@@ -211,11 +219,15 @@ void main() {
       final api = FakeJoinApi();
       final s = settings()
         ..serverUrl = 'http://8.148.235.80:8899'
-        ..token = 'qr-token';
+        ..token = 'device-token'
+        ..deviceId = 'dev_qr'
+        ..userId = 'u_qr';
       final sync = SyncService(s, api: api);
       final err = await sync.joinViaQr(goodPayload, api: api);
       expect(err, isNull);
-      expect(s.token, 'qr-token');
+      // Already holds its own working token for this account: kept.
+      expect(s.token, 'device-token');
+      expect(s.deviceId, 'dev_qr');
     });
   });
 

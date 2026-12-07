@@ -32,3 +32,6 @@ app/windows/flutter/generated_plugin_registrant.h
 # OS
 .DS_Store
 Thumbs.db
+
+# Flutter Web build output staged for the Docker image (deploy-server.py)
+/web/

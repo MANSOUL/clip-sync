@@ -1076,3 +1076,89 @@ class TestImageSync(unittest.TestCase):
         code, _ = self.req("POST", "/migrate", {"clips": clips2},
                            token=tok2)
         self.assertEqual(code, 409)
+
+
+class TestStaticWeb(unittest.TestCase):
+    """Flutter Web shell served at / from the same origin as the API."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="clip-sync-test-")
+        srv.MANAGER = srv.StoreManager(Path(tmp), owner_token="test-token")
+        cls.web = Path(tempfile.mkdtemp(prefix="clip-sync-web-"))
+        (cls.web / "index.html").write_text(
+            "<html><title>ClipPup</title></html>", encoding="utf-8")
+        (cls.web / "main.dart.js").write_text(
+            "x" * 20000, encoding="utf-8")
+        (cls.web / "canvaskit").mkdir()
+        (cls.web / "canvaskit" / "canvaskit.wasm").write_bytes(
+            b"\x00asm" + b"\x00" * 20000)
+        (cls.web / "manifest.json").write_text("{}", encoding="utf-8")
+        cls._old_web_dir = srv.WEB_DIR
+        srv.WEB_DIR = cls.web
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever,
+                         daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        srv.WEB_DIR = cls._old_web_dir
+
+    def raw(self, path, headers=None, method="GET"):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_root_serves_index_without_auth(self):
+        code, headers, body = self.raw("/")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn(b"ClipPup", body)
+        self.assertEqual(headers.get("Cache-Control"), "no-cache")
+
+    def test_js_and_wasm_mime_and_gzip(self):
+        code, headers, body = self.raw(
+            "/main.dart.js", {"Accept-Encoding": "gzip"})
+        self.assertEqual(code, 200)
+        self.assertIn("text/javascript", headers["Content-Type"])
+        self.assertEqual(headers.get("Content-Encoding"), "gzip")
+        self.assertLess(len(body), 20000)
+        code, headers, _ = self.raw("/canvaskit/canvaskit.wasm")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "application/wasm")
+
+    def test_spa_fallback_and_missing_file_404(self):
+        code, _, body = self.raw("/some/app/route")
+        self.assertEqual(code, 200)
+        self.assertIn(b"ClipPup", body)
+        code, _, _ = self.raw("/nope.js")
+        self.assertEqual(code, 404)
+
+    def test_traversal_never_escapes_web_dir(self):
+        code, _, body = self.raw("/../server.py")
+        self.assertNotIn(b"StoreManager", body)
+        code, _, body = self.raw("/%2e%2e/%2e%2e/etc/passwd")
+        self.assertNotIn(b"root:", body)
+
+    def test_api_routes_still_win_and_still_need_auth(self):
+        code, _, _ = self.raw("/clip")
+        self.assertEqual(code, 401)
+        code, _, body = self.raw("/health")
+        self.assertEqual((code, json.loads(body)), (200, {"ok": True}))
+        code, _, _ = self.raw("/history")
+        self.assertEqual(code, 401)
+
+    def test_head_static(self):
+        code, headers, body = self.raw("/", method="HEAD")
+        self.assertEqual(code, 200)
+        self.assertEqual(body, b"")
+        self.assertGreater(int(headers["Content-Length"]), 0)

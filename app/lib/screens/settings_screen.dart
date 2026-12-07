@@ -1,8 +1,9 @@
-import 'dart:io';
-
 import 'package:material_ui/material_ui.dart';
 
+import 'package:flutter/foundation.dart';
+
 import '../pairing.dart';
+import '../platform_info.dart';
 import '../puppy_ui.dart';
 import '../settings_store.dart';
 import '../sync_service.dart';
@@ -183,8 +184,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final configured = widget.settings.isConfigured;
-    // mobile_scanner 支持 Android / iOS / macOS；Windows 走粘贴配对码。
-    final canScan = Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+    // mobile_scanner 支持 Android / iOS / macOS；Windows 和网页
+    // 走粘贴配对码。
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
       body: ListView(
@@ -202,8 +203,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     const SizedBox(height: 8),
-                    const Text('新设备扫个码，小汪就认得新地址了，'
-                        '不用手打一长串暗号。'),
+                    Text(kIsWeb
+                        ? '在已配对的设备上打开配对二维码，复制配对码文字，'
+                            '粘贴到下面，小汪就认得这个浏览器了。'
+                        : '新设备扫个码，小汪就认得新地址了，'
+                            '不用手打一长串暗号。'),
                   ],
                 ),
               ),
@@ -224,7 +228,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: const Text('显示配对二维码'),
                 ),
               ),
-              if (canScan) ...[
+              if (canScanQr) ...[
                 const SizedBox(width: 12),
                 Expanded(
                   child: OutlinedButton(
@@ -242,10 +246,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 12),
           TextField(
             controller: _pasteCtrl,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: '粘贴配对码',
-              hintText: '没有摄像头时，把另一台设备显示的配对码文字粘贴到这里',
-              border: OutlineInputBorder(),
+              hintText: kIsWeb
+                  ? '把另一台设备配对二维码下面的配对码文字粘贴到这里'
+                  : '没有摄像头时，把另一台设备显示的配对码文字粘贴到这里',
+              border: const OutlineInputBorder(),
             ),
             maxLines: 3,
           ),
@@ -321,7 +327,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
           ),
-          if (Platform.isMacOS || Platform.isWindows) ...[
+          if (isDesktopPlatform) ...[
             const SizedBox(height: 16),
             Card(
               child: SwitchListTile(
@@ -342,11 +348,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
           const SizedBox(height: 24),
-          const Text(
-            '手机端（安卓 / iPhone）每次打开 app 会自动同步一次，'
-            '也可以点“同步一下”。系统不允许 app 在后台读剪切板，'
-            '所以手机上没有全自动同步。',
-            style: TextStyle(color: PuppyColors.muted),
+          Text(
+            kIsWeb
+                ? '网页版在标签页打开时自动接收新信；浏览器在 HTTP 下'
+                    '不让读剪贴板，发送请用首页的手动寄信框。'
+                    '接上 HTTPS 后就能自动同步。'
+                : '手机端（安卓 / iPhone）每次打开 app 会自动同步一次，'
+                    '也可以点“同步一下”。系统不允许 app 在后台读剪切板，'
+                    '所以手机上没有全自动同步。',
+            style: const TextStyle(color: PuppyColors.muted),
           ),
         ],
       ),
