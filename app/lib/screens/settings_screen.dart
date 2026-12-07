@@ -116,7 +116,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _applyResult = err;
       }
     });
-    if (err == null) await _askDeviceName();
+    if (err == null) {
+      await _joinSucceeded('小汪到家啦，认得这个地址了，开始送信');
+    }
+  }
+
+  /// 加入/配对成功：先起名（只问一次），然后直接回首页并明确
+  /// 告诉用户成功了。以前只在设置页底部闪一条 SnackBar，很容易
+  /// 没看见，人还留在设置页不知道到底成没成。
+  Future<void> _joinSucceeded(String message) async {
+    await _askDeviceName();
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 4),
+      ),
+    );
   }
 
   Future<void> _showQr() async {
@@ -135,11 +153,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (joined == true && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('扫码加入成功，开始同步')),
-      );
-      await _askDeviceName();
-      setState(() {});
+      await _joinSucceeded('扫码加入成功，小汪认得新地址了，开始送信');
     }
   }
 
@@ -163,11 +177,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _joining = false);
     if (err == null) {
       _pasteCtrl.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('配对码加入成功，开始同步')),
-      );
-      await _askDeviceName();
-      setState(() {});
+      await _joinSucceeded('配对成功，小汪认得新地址了，开始送信');
     } else {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(err)));

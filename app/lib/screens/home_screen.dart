@@ -132,6 +132,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _openSettings() async {
+    final wasConfigured = widget.settings.isConfigured;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) =>
@@ -139,7 +140,10 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     if (mounted) {
-      setState(() {});
+      setState(() {
+        // 在设置里刚加入/配对成功回到首页：让小汪蹦一下庆祝。
+        if (!wasConfigured && widget.settings.isConfigured) _celebrate++;
+      });
       if (widget.settings.isConfigured) _loadDeviceCount();
     }
   }
@@ -150,7 +154,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (joined == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('小汪到家啦，开始送信')),
+        const SnackBar(
+          content: Text('扫码加入成功，小汪认得新地址了，开始送信'),
+          duration: Duration(seconds: 4),
+        ),
       );
       setState(() => _celebrate++);
       _loadDeviceCount();

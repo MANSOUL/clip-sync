@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../desktop_shell.dart';
 import '../pairing.dart';
 import '../puppy_ui.dart';
 import '../settings_store.dart';
@@ -26,6 +27,20 @@ class QrShowScreen extends StatefulWidget {
 
 class _QrShowScreenState extends State<QrShowScreen> {
   bool _refreshing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 桌面端失焦自动隐藏会把二维码藏起来，扫码中途点别处就断了；
+    // 这个页面在前台时先暂停自动隐藏。
+    setDesktopAutoHideSuspended(true);
+  }
+
+  @override
+  void dispose() {
+    setDesktopAutoHideSuspended(false);
+    super.dispose();
+  }
 
   Future<void> _copyCode(String code) async {
     await Clipboard.setData(ClipboardData(text: code));

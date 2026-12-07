@@ -6,3 +6,6 @@ import 'sync_service.dart';
 /// tray_manager/window_manager import dart:io unconditionally, so
 /// merely importing them would break the web build.
 Future<void> initDesktopShell(SyncService sync) async {}
+
+/// No window to hide on web/mobile; see desktop_shell_io.dart.
+void setDesktopAutoHideSuspended(bool suspended) {}
